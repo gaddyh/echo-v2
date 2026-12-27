@@ -20,6 +20,7 @@ provider — no network, no production model calls, CI-safe:
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -38,6 +39,7 @@ from echo_v2.services.guard_identity_registry import GuardUnifiedIdentityState
 from echo_v2.services.guard_pseudonymization import (
     DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY,
     DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS,
+    GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV,
     GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY_ENV,
     GUARD_PSEUDONYMIZATION_MODEL_ENV,
     GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS_ENV,
@@ -538,6 +540,46 @@ async def test_previous_context_is_byte_identical_and_never_re_transformed() -> 
     assert "מיקה (monitored child)" in serialized
 
 
+@pytest.mark.parametrize("chat_type", ["private", "group", "newsletter"])
+@pytest.mark.parametrize("limit", [0, 1, 10])
+async def test_model_context_limit_preserves_new_messages_and_roster(
+    chat_type: str, limit: int
+) -> None:
+    provider = ScriptedPlansProvider()
+    context = (
+        _message("c1", "P1", "oldest"),
+        _message("c2", "P1", "newest"),
+    )
+    latest = (_message("w1", "P1", "דנה פה"),)
+    expected_history_count = min(limit, len(context))
+    provider.script(
+        _plan(_mention(f"M{expected_history_count + 1}", "דנה", 1, "participant", "P1"))
+    )
+    service = GuardPseudonymizationService(
+        provider, model=MODEL, hmac_secret=SECRET, context_message_limit=limit
+    )
+    request = _request(
+        new_messages=latest,
+        context=context,
+        roster={"P1": ["דנה"]},
+        chat_type=chat_type,
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "ready"
+    assert result.calls == 1
+    assert result.messages is not None
+    assert result.messages[0].message_id == "w1"
+    assert result.messages[0].text == "P1 פה"
+    payload = json.loads(provider.calls[0]["data"])
+    assert payload["participant_roster"] == {"P1": ["דנה"]}
+    assert payload["conversation"]["context"]["chat_type"] == chat_type
+    assert [m["text"] for m in payload["conversation"]["previous_messages"]] == (
+        ["oldest", "newest"][-expected_history_count:] if expected_history_count else []
+    )
+    assert payload["conversation"]["latest_messages"][0]["text"] == "דנה פה"
+    assert request.context_messages == context
+
+
 async def test_context_transformation_is_refused_as_immutable_violation() -> None:
     """A plan touching a previously-pseudonymized context message is
     refused — historical context is never rewritten.
@@ -832,6 +874,29 @@ def test_settings_defaults_match_the_validated_runtime() -> None:
     assert settings.max_concurrency == DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY
     assert DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS == 90.0
     assert DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY == 4
+
+
+@pytest.mark.parametrize("raw,expected", [("0", 0), ("5", 5), ("10", 10), ("", 10)])
+def test_settings_context_limit(raw: str, expected: int) -> None:
+    settings = load_guard_pseudonymization_settings(
+        {
+            GUARD_PSEUDONYMIZATION_MODEL_ENV: "gpt-test",
+            GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV: raw,
+        }
+    )
+    assert settings is not None
+    assert settings.context_message_limit == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "11", "many"])
+def test_settings_invalid_context_limit(raw: str) -> None:
+    with pytest.raises(ValueError, match="CONTEXT_MESSAGES"):
+        load_guard_pseudonymization_settings(
+            {
+                GUARD_PSEUDONYMIZATION_MODEL_ENV: "gpt-test",
+                GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV: raw,
+            }
+        )
 
 
 def test_settings_invalid_values_fail_loudly() -> None:
@@ -1337,11 +1402,12 @@ def test_build_service_uses_the_pinned_provider() -> None:
     client = httpx.AsyncClient()
     service = build_guard_pseudonymization_service(
         client,
-        GuardPseudonymizationSettings(model="factory-model"),
+        GuardPseudonymizationSettings(model="factory-model", context_message_limit=0),
         api_key="key",
         hmac_secret=SECRET,
     )
     assert service.model == "factory-model"
+    assert service._context_message_limit == 0
     # The provider is the pinned package's own (never an SDK/traced client).
     assert type(service._detector.provider) is OpenAIProvider
 

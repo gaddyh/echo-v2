@@ -549,7 +549,10 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   trusted-upstream participant roster (P identifier → known display
   names/aliases), up to 10 previously pseudonymized context messages
   (passed through byte-identically, never re-transformed) and the
-  loaded external-entity registry state. Caller-visible message ids,
+  loaded external-entity registry state. The shared pseudonymization adapter
+  limits model-facing history with `GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES`
+  (0–10, default 10; 0 sends latest messages only). This does not alter
+  the roster, registry, stored messages, or downstream analyzer history. Caller-visible message ids,
   timestamps, ordering and metadata never reach the model (the model
   sees request-local `M` identifiers) and are echoed back verbatim.
 - **External-entity (E) registry**: durable `E1, E2, …` labels for
