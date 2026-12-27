@@ -391,6 +391,7 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
     from unittest.mock import AsyncMock
 
     import httpx
+    from guardmyteen_ai.providers.openai import OpenAIProvider
 
     from echo_v2.app import main
     from echo_v2.observability.alert_checker import AlertChecker
@@ -422,6 +423,8 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         "WAHA_CHAT_METADATA_ENABLED": "true",
         "GUARD_SIMPLE_ENABLED": "true",
         "GUARD_ANALYSIS_MODE": "cognitive",
+        "GUARD_COGNITIVE_DISABLE_AUTOMATIC_CACHE": "true",
+        "GUARD_COGNITIVE_PROMPT_CACHING_ENABLED": "false",
         "GUARD_IDENTITY_MODE": "stable_pseudonymized",
         "GUARD_IDENTITY_HMAC_SECRET": "local-test-key-" * 4,
         "GUARD_PSEUDONYMIZATION_MODEL": "gpt-6-luna",
@@ -536,6 +539,15 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         httpx.AsyncClient, "send", AsyncMock(side_effect=AssertionError("network call"))
     )
 
+    providers = []
+    provider_init = OpenAIProvider.__init__
+
+    def record_provider(self, *args, **kwargs):
+        provider_init(self, *args, **kwargs)
+        providers.append(self)
+
+    monkeypatch.setattr(OpenAIProvider, "__init__", record_provider)
+
     app = main.create_app()
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
@@ -545,6 +557,11 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         assert worker._newsletter_processor is None
         assert worker._processor is None
         assert isinstance(worker._universal_processor._analyzer, GuardCognitiveAnalyzer)
+        runtime = worker._universal_processor._analyzer._analyzer
+        cognitive_provider = runtime.provider._provider
+        assert cognitive_provider.disable_automatic_cache is True
+        assert cognitive_provider.prompt_caching is False
+        assert [p for p in providers if p.disable_automatic_cache] == [cognitive_provider]
         assert worker._universal_processor._identity_mode == "stable_pseudonymized"
         assert worker._incident_evaluator is not None
         assert worker._cognitive_judge is not None
@@ -588,6 +605,7 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
     monkeypatch.setenv("GUARD_SIMPLE_ENABLED", "true")
     monkeypatch.setenv("GUARD_IDENTITY_MODE", "legacy")
     monkeypatch.setenv("GUARD_ANALYSIS_MODE", "legacy")
+    monkeypatch.delenv("GUARD_COGNITIVE_DISABLE_AUTOMATIC_CACHE", raising=False)
     monkeypatch.setenv("GUARD_INCIDENT_TRACKER_ENABLED", "true")
     monkeypatch.setenv("OPS_METRICS_ENABLED", "false")
 
@@ -619,6 +637,8 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
                 assert isinstance(
                     worker._universal_processor._analyzer, ShadowCognitiveAnalyzer
                 )
+                runtime = worker._universal_processor._analyzer._cognitive._analyzer
+                assert runtime.provider._provider.disable_automatic_cache is False
             if master == "true":
                 assert isinstance(
                     worker._newsletter_processor, GuardNewsletterProcessor
