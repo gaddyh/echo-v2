@@ -184,9 +184,12 @@ _NOTIFICATION_KINDS = (
 )
 _NOTIFICATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in _NOTIFICATION_KINDS)
 # The Guard-product AI cost scope — every operation the Guard pipeline
-# spends on AI (analyzers, cognitive stages, incident matcher, judges,
-# WFM), excluding media enrichment and utility operations.
+# spends on AI (including pseudonymization and judges), excluding media
+# enrichment, WFM and utility operations.
 _GUARD_AI_OPERATIONS_SQL = ", ".join(f"'{op}'" for op in GUARD_AI_OPERATIONS)
+_GUARD_MEDIA_OPERATIONS_SQL = (
+    "'media_audio', 'media_image', 'media_video', 'media_document', 'media_link'"
+)
 # Non-billable cognitive batch markers (``ledger_role='batch_marker'``)
 # are batch dimension records, not provider calls: excluded from
 # provider-call counts, unknown-cost counts, priced-coverage denominators,
@@ -3525,6 +3528,7 @@ class OpsCenterService:
         )
         cognitive_breakdown = await self._cognitive_breakdown(session, since)
         calendar = await self._calendar_windows(session, now)
+        guard_user_economics = await self._guard_user_economics(session, now)
         by_child = await self._rows(
             session,
             f"""
@@ -3614,6 +3618,7 @@ class OpsCenterService:
             "daily": daily,
             "cognitive_breakdown": cognitive_breakdown,
             "calendar": calendar,
+            "guard_user_economics": guard_user_economics,
             "monitored_users": int(monitored),
             "active_ai_users": int(active_ai_users),
             "cost_per_monitored_user_usd": (
@@ -3917,6 +3922,8 @@ class OpsCenterService:
                 f"""
                 SELECT sum(estimated_cost_usd) AS guard_cost_usd,
                        count(*) AS guard_model_calls,
+                       sum(estimated_cost_usd) FILTER (WHERE child_user_id IS NOT NULL)
+                           AS attributed_guard_cost_usd,
                        count(DISTINCT child_user_id) AS active_guard_children
                   FROM ai_usage_events
                  WHERE operation IN ({_GUARD_AI_OPERATIONS_SQL})
@@ -3958,12 +3965,102 @@ class OpsCenterService:
                     else None
                 ),
                 "guard_cost_per_active_child_usd": (
-                    round(guard_cost / int(guard["active_guard_children"] or 0), 6)
-                    if guard_cost is not None and guard["active_guard_children"]
+                    round(
+                        float(guard["attributed_guard_cost_usd"])
+                        / int(guard["active_guard_children"]),
+                        6,
+                    )
+                    if guard["attributed_guard_cost_usd"] is not None
+                    and guard["active_guard_children"]
                     else None
                 ),
             }
         return windows
+
+    async def _guard_user_economics(
+        self, session: AsyncSession, now: datetime
+    ) -> dict[str, Any]:
+        """Trailing seven-day known AI spend / enrolled, provisioned child-days.
+
+        A child contributes elapsed time since both enrollment and first
+        connection creation (bounded by the window), including quiet days.
+        Current active links are deduplicated; this approximates exposure,
+        not historical socket uptime. Only costs attributable to the same
+        cohort and exposure interval enter the numerator. Unattributed
+        usage is reported separately rather than assigned to children.
+        """
+        row = await self._one(
+            session,
+            f"""
+            WITH enrollment AS (
+                SELECT child_user_id, min(coalesce(
+                    safety_enabled_at, guardian_authorized_at, created_at
+                )) AS enrolled_at
+                  FROM guardian_child_links
+                 WHERE status = 'active'
+                 GROUP BY child_user_id
+            ), connections AS (
+                SELECT user_id, min(created_at) AS provisioned_at
+                  FROM whatsapp_connections
+                 GROUP BY user_id
+            ), cohort AS (
+                SELECT child_user_id,
+                       greatest(enrolled_at, provisioned_at,
+                                CAST(:start AS timestamptz)) AS observed_since
+                  FROM enrollment JOIN connections ON user_id = child_user_id
+                 WHERE greatest(enrolled_at, provisioned_at) < :now
+            ), scoped AS (
+                SELECT e.*
+                  FROM ai_usage_events e
+                 WHERE e.created_at >= :start AND e.created_at < :now
+                   AND (operation IN ({_GUARD_AI_OPERATIONS_SQL})
+                        OR operation IN ({_GUARD_MEDIA_OPERATIONS_SQL}))
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
+            ), attributed AS (
+                SELECT e.*
+                  FROM scoped e JOIN cohort c USING (child_user_id)
+                 WHERE e.created_at >= c.observed_since
+            )
+            SELECT (SELECT count(*) FROM cohort) AS children,
+                   (SELECT sum(extract(epoch FROM
+                       (CAST(:now AS timestamptz) - observed_since)) / 86400)
+                      FROM cohort) AS child_days,
+                   count(*) AS calls,
+                   count(*) FILTER (WHERE estimated_cost_usd IS NULL)
+                       AS unknown_cost_calls,
+                   count(DISTINCT (created_at AT TIME ZONE 'UTC')::date)
+                       FILTER (WHERE operation IN ({_GUARD_AI_OPERATIONS_SQL}))
+                       AS active_days,
+                   sum(estimated_cost_usd)
+                       FILTER (WHERE operation IN ({_GUARD_AI_OPERATIONS_SQL}))
+                       AS pipeline_cost,
+                   sum(estimated_cost_usd)
+                       FILTER (WHERE operation IN ({_GUARD_MEDIA_OPERATIONS_SQL}))
+                       AS media_cost,
+                   sum(estimated_cost_usd) AS attributed_cost,
+                   (SELECT sum(estimated_cost_usd) FROM scoped
+                     WHERE child_user_id IS NULL) AS unattributed_cost
+              FROM attributed
+            """,
+            {"start": now - timedelta(days=7), "now": now},
+        )
+        child_days = float(row["child_days"] or 0)
+        eligible = child_days > 0 and int(row["active_days"] or 0) >= 3
+
+        def projected(cost: Any) -> float | None:
+            return (
+                round(float(cost) / child_days * 30, 6)
+                if eligible and cost is not None
+                else None
+            )
+
+        return {
+            **row,
+            "child_days": round(child_days, 3),
+            "projected_pipeline_monthly_per_child_usd": projected(row["pipeline_cost"]),
+            "projected_total_monthly_per_child_usd": projected(row["attributed_cost"]),
+            "window_days": 7,
+        }
 
     async def _cache_metrics(
         self, session: AsyncSession, since: datetime

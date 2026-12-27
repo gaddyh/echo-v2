@@ -239,5 +239,10 @@ GUARD_AI_OPERATIONS: tuple[str, ...] = (
     COGNITIVE_STAGE_OPERATION,
     "guard_incident_match",
     "analysis_judge",
-    "wfm_analyzer",
+    "guard_pseudonymization",
+    "guard_newsletter_v2",
+    "guard_cognitive_judge",
+    "guard_newsletter_judge",
+    "guard_security_judge",
+    "guard_exposure_judge",
 )

@@ -1489,6 +1489,12 @@ async def test_snapshot_empty_database_is_all_na_not_zero(
     assert overview["healthy_workers"] == 0
     assert sections["ai_costs"]["overview"]["total_cost_usd"] is None
     assert sections["ai_costs"]["monthly_run_rate_usd"] is None
+    assert (
+        sections["ai_costs"]["guard_user_economics"][
+            "projected_total_monthly_per_child_usd"
+        ]
+        is None
+    )
     # Provider with no rows still renders N/A backlog rather than zero.
     providers = sections["providers"]["providers"]
     assert providers == []
@@ -2791,6 +2797,86 @@ async def test_monthly_projection_eligible_with_non_billable_markers(
     assert costs["monthly_run_rate_usd"] == round(0.003 / 7 * 30, 6)
     # The calendar model-call counts exclude the markers.
     assert costs["calendar"]["today"]["model_calls"] == 0  # all rows are 3+ days old
+
+
+async def test_guard_monthly_per_child_projection_uses_matched_child_days(
+    session_factory, clean_db
+) -> None:
+    guardian = await insert_user(session_factory, "+972500000892")
+    old = await insert_user(session_factory, "+972500000893")
+    new = await insert_user(session_factory, "+972500000894")
+    for child, age in ((old, 10), (new, 2)):
+        await insert_connection(session_factory, child, "waha", "connected")
+        started = NOW - timedelta(days=age)
+        await _exec(
+            session_factory,
+            """
+            UPDATE whatsapp_connections SET created_at = :started
+             WHERE user_id = :child
+            """,
+            {"child": child, "started": started},
+        )
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO guardian_child_links (
+                guardian_user_id, child_user_id, status,
+                guardian_authorized_at, safety_enabled_at, created_at
+            ) VALUES (:guardian, :child, 'active', :started, :started, :started)
+            """,
+            {"guardian": guardian, "child": child, "started": started},
+        )
+    # Three active days, a quiet new child contributing only two days,
+    # and one known-cost row per operation missing from the old scope.
+    for user, operation, day, cost, details in (
+        (old, "guard_pseudonymization", 5, 0.03, {}),
+        (old, "guard_cognitive_judge", 4, 0.02, {}),
+        (old, "guard_newsletter_v2", 3, 0.02, {}),
+        (old, "guard_newsletter_judge", 3, 0.02, {}),
+        (old, "media_audio", 3, 0.03, {}),
+        (old, "guard_security_judge", 3, None, {}),
+        (old, "guard_cognitive", 3, None, {"ledger_role": "batch_marker"}),
+        (old, "wfm_analyzer", 3, 1.0, {}),
+        (guardian, "guard_pseudonymization", 3, 1.0, {}),
+        (new, "guard_pseudonymization", 3, 1.0, {}),
+        (None, "media_video", 3, 0.05, {}),
+    ):
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO ai_usage_events (
+                invocation_id, provider, operation, model, usage_type,
+                usage_details, estimated_cost_usd, cost_source, status,
+                created_at, child_user_id, price_version
+            ) VALUES (gen_random_uuid(), 'openai', :operation, 'gpt-6-luna',
+                'tokens', CAST(:details AS jsonb), :cost, :source, 'success',
+                :at, :child, 'pv-test')
+            """,
+            {
+                "operation": operation,
+                "details": json.dumps(details),
+                "cost": cost,
+                "source": "unknown" if cost is None else "measured_usage_priced",
+                "at": NOW - timedelta(days=day),
+                "child": user,
+            },
+        )
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    economics = costs["guard_user_economics"]
+    assert economics["children"] == 2
+    assert economics["child_days"] == 9
+    assert economics["active_days"] == 3
+    assert economics["calls"] == 6
+    assert economics["unknown_cost_calls"] == 1
+    assert float(economics["pipeline_cost"]) == pytest.approx(0.09)
+    assert float(economics["attributed_cost"]) == pytest.approx(0.12)
+    assert float(economics["unattributed_cost"]) == pytest.approx(0.05)
+    assert economics["projected_pipeline_monthly_per_child_usd"] == 0.3
+    assert economics["projected_total_monthly_per_child_usd"] == 0.4
+    # Month-to-date Guard scope includes the new operations but not WFM/media.
+    assert costs["calendar"]["month_to_date"]["guard_cost_usd"] == pytest.approx(2.09)
 
 
 async def test_error_view_reports_pipeline_event_errors(

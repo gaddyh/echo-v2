@@ -1579,7 +1579,14 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     renderEconomics(
       {sections: {monitoring: {available: true, guard_users: 2, connected_users: 2}}},
       {sections: {
-        ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.004},
+        ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5},
+          cost_per_monitored_user_usd: 0.91,
+          calendar: {month_to_date: {guard_cost_per_active_child_usd: 0.003, active_guard_children: 2}},
+          guard_user_economics: {
+            children: 2, child_days: 14, unknown_cost_calls: 1,
+            projected_pipeline_monthly_per_child_usd: 0.004,
+            projected_total_monthly_per_child_usd: 0.006, unattributed_cost: 0.002
+          }},
         overview: {available: true, monitored_users: 2, connected_users: 2},
       }, health: {status: 'healthy', issues: []}}
     );
@@ -1590,8 +1597,18 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (economics.includes('NaN')) {
       throw new Error('currency rendering must never produce NaN');
     }
-    if (!economics.includes('$1.50') || !economics.includes('$0.0040')) {
+    if (!economics.includes('$1.50') || !economics.includes('$0.0040') ||
+        !economics.includes('$0.0060') || !economics.includes('$0.0030') ||
+        !economics.includes('$0.0020')) {
       throw new Error('currency values must render as formatted USD with small-value precision');
+    }
+    if (!economics.includes('Projected monthly Guard AI cost per teenager</span><strong>$0.0060</strong>') ||
+        !economics.includes('Projected monthly Guard pipeline cost per teenager</span><strong>$0.0040</strong>') ||
+        !economics.includes('Guard pipeline cost per attributed account — month to date</span><strong>$0.0030</strong>') ||
+        !economics.includes('Unattributed Guard and media cost — last 7 days</span><strong>$0.0020</strong>') ||
+        !economics.includes('14 child-days') || !economics.includes('incomplete pricing') ||
+        economics.includes('$0.91')) {
+      throw new Error('Guard projections must use the new cohort fields and distinguish MTD, media and incomplete pricing');
     }
     if (!economics.includes('Operational issues') || !economics.includes('None')) {
       throw new Error('a healthy state must render when no issues exist and health data is available');
@@ -1614,6 +1631,10 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       {sections: {ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.75}, overview: {available: true, monitored_users: 2, connected_users: 1}}, health: {status: 'warning', issues: [{severity: 'warning', category: 'inbox_backlog_aging', subsystem: 'ingestion', message: 'WAHA inbox backlog oldest message is 2h old.'}]}}
     );
     const economics3 = elements.get('economics-body').innerHTML;
+    if (economics3.includes('$0.75') ||
+        !economics3.includes('Projected monthly Guard AI cost per teenager</span><strong><span class="na">N/A</span></strong>')) {
+      throw new Error('missing projection telemetry must not fall back to the old all-account ratio');
+    }
     if (!economics3.includes('1 issues require attention') && !economics3.includes('1</strong>')) {
       throw new Error('existing issues must render as a concise warning');
     }
