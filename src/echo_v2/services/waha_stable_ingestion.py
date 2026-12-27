@@ -80,6 +80,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol, cast
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -240,6 +241,7 @@ class WahaStableIngestionSettings:
     max_attempts: int = DEFAULT_WAHA_STABLE_MAX_ATTEMPTS
     backoff_base_seconds: int = DEFAULT_WAHA_STABLE_BACKOFF_SECONDS
     stale_retries: int = DEFAULT_WAHA_STABLE_STALE_RETRIES
+    wfm_exempt_user_ids: frozenset[str] = frozenset()
 
 
 def load_waha_stable_ingestion_settings(
@@ -255,6 +257,19 @@ def load_waha_stable_ingestion_settings(
         except ValueError as exc:
             raise ValueError(f"invalid {name}={raw!r}: expected an integer") from exc
 
+    try:
+        wfm_exempt_user_ids = frozenset(
+            str(UUID(value.strip()))
+            for value in (
+                source.get("WFM_PSEUDONYMIZATION_EXEMPT_USER_IDS") or ""
+            ).split(",")
+            if value.strip()
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "WFM_PSEUDONYMIZATION_EXEMPT_USER_IDS requires Echo user UUIDs"
+        ) from exc
+
     settings = WahaStableIngestionSettings(
         max_attempts=_int(
             WAHA_STABLE_MAX_ATTEMPTS_ENV, DEFAULT_WAHA_STABLE_MAX_ATTEMPTS
@@ -265,6 +280,7 @@ def load_waha_stable_ingestion_settings(
         stale_retries=_int(
             WAHA_STABLE_STALE_RETRIES_ENV, DEFAULT_WAHA_STABLE_STALE_RETRIES
         ),
+        wfm_exempt_user_ids=wfm_exempt_user_ids,
     )
     if (
         settings.max_attempts < 1
@@ -736,6 +752,7 @@ class WahaStableIngestionService:
         # they are handled independently (a pseudonymization failure in
         # a private/group chat never prevents the newsletter write).
         newsletter: list[WahaInboxMessage] = []
+        wfm_verbatim: list[WahaInboxMessage] = []
 
         # -- per-message identity resolution (transient) -----------------
         # The fallback flag propagates by the COMPLETE transported key:
@@ -759,6 +776,11 @@ class WahaStableIngestionService:
                 newsletter.append(message)
                 continue
             child_id = str(connection.user_id)
+            # Only the server-resolved Echo user UUID can enable the WFM
+            # exception; no session or envelope supplied identity can do so.
+            if child_id in self._settings.wfm_exempt_user_ids:
+                wfm_verbatim.append(message)
+                continue
             scope = scope_fingerprint(
                 self._secret,
                 monitored_child_id=child_id,
@@ -814,6 +836,26 @@ class WahaStableIngestionService:
             inserted += newsletter_result.inserted
             updated += newsletter_result.updated
             persisted.extend(newsletter)
+
+        # WFM keeps the original envelope and identifiers, but shares the
+        # transaction and atomic edit no-downgrade protection.
+        if wfm_verbatim:
+            before = len(duplicates)
+            wfm_result = await self._commit_rows(
+                batch_id,
+                wfm_verbatim,
+                child_id="",
+                canonical_chat="",
+                staging=None,
+                duplicates=duplicates,
+                raw_wfm=True,
+            )
+            inserted += wfm_result.inserted
+            updated += wfm_result.updated
+            dropped = {(m.session, m.message_id) for m in duplicates[before:]}
+            persisted.extend(
+                m for m in wfm_verbatim if (m.session, m.message_id) not in dropped
+            )
 
         # -- split by (monitored child, canonical chat) ------------------
         groups: dict[tuple[str, str], list[_Prepared]] = {}
@@ -1472,6 +1514,7 @@ class WahaStableIngestionService:
         canonical_chat: str,
         staging: Any | None,
         duplicates: list[WahaInboxMessage] | None = None,
+        raw_wfm: bool = False,
     ) -> WahaBatchIngestResult:
         """ONE caller-managed transaction: staged identity keys + inbox rows.
 
@@ -1499,13 +1542,28 @@ class WahaStableIngestionService:
         commits, so the decision is authoritative at commit time in
         every interleaving.
         """
+        def is_nonapplicable(data: str) -> bool:
+            if not raw_wfm:
+                return _is_nonapplicable_edit_sanitized(data)
+            fields = parse_envelope_fields(data)
+            return fields.edit_recovery is not None or (
+                isinstance(fields.suppress_reason, str)
+                and fields.suppress_reason.startswith("edit_")
+            )
+
+        def recovery_target(data: str) -> str | None:
+            if not raw_wfm:
+                return _sanitized_edit_recovery(data)
+            target = (parse_envelope_fields(data).edit_recovery or {}).get("target")
+            return target if isinstance(target, str) else None
+
         if not rows and staging is None:
             return WahaBatchIngestResult(0, 0, 0)
         async with self._session_factory() as session, session.begin():
             await session.execute(text("SET LOCAL synchronous_commit = on"))
             kept_rows = rows
             nonapplicable = [
-                r for r in rows if _is_nonapplicable_edit_sanitized(r.data)
+                r for r in rows if is_nonapplicable(r.data)
             ]
             if nonapplicable:
                 stored_forms = await self._inbox.stored_data(
@@ -1517,9 +1575,7 @@ class WahaStableIngestionService:
                 kept_rows = []
                 for row in rows:
                     stored_json = stored_forms.get((row.session, row.message_id))
-                    if stored_json is None or not _is_nonapplicable_edit_sanitized(
-                        row.data
-                    ):
+                    if stored_json is None or not is_nonapplicable(row.data):
                         kept_rows.append(row)
                         continue
                     try:
@@ -1530,7 +1586,7 @@ class WahaStableIngestionService:
                     if stored_fields.edit_target_id is None:
                         kept_rows.append(row)
                         continue
-                    recovery = _sanitized_edit_recovery(row.data)
+                    recovery = recovery_target(row.data)
                     if recovery is not None and (
                         stored_fields.edit_target_id != recovery
                     ):
@@ -1809,7 +1865,10 @@ class DerivedTextPseudonymizer:
         """
         if not (text or "").strip():
             return text
-        if message.chat_id.endswith("@newsletter"):
+        if (
+            str(message.user_id) in self._settings.wfm_exempt_user_ids
+            or message.chat_id.endswith("@newsletter")
+        ):
             return text
         scope, _, server = message.chat_id.partition("@")
         if not scope or not server:

@@ -5732,3 +5732,36 @@ async def test_terminal_broadcast_record_self_heals(session_factory, clean_db) -
     assert await _failure_rows(session_factory) == [], (
         "the stale terminal record must be cleared on self-heal"
     )
+
+
+async def test_wfm_exemption_is_per_resolved_user(session_factory, clean_db) -> None:
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    wfm_id = await _insert_child(session_factory, "Personal WFM")
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    await _insert_waha_connection(session_factory, wfm_id, "echo-wfm")
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=WahaStableIngestionSettings(wfm_exempt_user_ids=frozenset({wfm_id})),
+    )
+    raw = _envelope(
+        jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="כן, אני מגיע עם דני"
+    )
+    batch = [
+        _wire("wfm", raw, timestamp=DAY1, seq=1, session="echo-wfm"),
+        _wire("guard", raw, timestamp=DAY1, seq=2),
+    ]
+    outcome = await service.ingest_batch("mixed-wfm", batch)
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wfm"]["data"] == raw
+    assert rows["wfm"]["chat_jid"] == CHAT_GROUP
+    assert rows["wfm"]["content_sha256"] is None
+    # Guard must never receive the raw envelope, even in a mixed batch.
+    assert not outcome.held
+    assert rows["guard"]["data"] != raw
+    assert rows["guard"]["chat_jid"] != CHAT_GROUP
+    assert provider.calls == 1
+    assert any(message.message_id == "wfm" for message in outcome.persisted)

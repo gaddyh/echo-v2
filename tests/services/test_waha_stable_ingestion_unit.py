@@ -747,3 +747,38 @@ def test_pseudonymized_bot_chat_id_preserves_namespace() -> None:
     assert chat_id == f"{scope}@bot"
     with pytest.raises(ValueError):
         pseudonymized_chat_id(scope, "bots")
+
+
+
+def test_wfm_exempt_user_ids_are_explicit_uuids() -> None:
+    key = "WFM_PSEUDONYMIZATION_EXEMPT_USER_IDS"
+    user_id = "12345678-1234-5678-9abc-123456789abc"
+    assert not load_waha_stable_ingestion_settings({}).wfm_exempt_user_ids
+    settings = load_waha_stable_ingestion_settings({key: user_id})
+    assert settings.wfm_exempt_user_ids == frozenset({user_id})
+    with pytest.raises(ValueError, match=key):
+        load_waha_stable_ingestion_settings({key: "not-a-user-id"})
+
+
+async def test_wfm_derived_text_keeps_names_without_model() -> None:
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    registry = _FakeIdentityRegistry()
+    provider = _PlansProvider({})
+    transform = DerivedTextPseudonymizer(
+        identity_registry=registry,
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+        settings=WahaStableIngestionSettings(
+            wfm_exempt_user_ids=frozenset({"child-1"})
+        ),
+    )
+    message = _derived_message(chat_id="123456789@g.us", sender_name="Dana")
+    assert await transform(message, "Dana is coming") == "Dana is coming"
+    assert registry.commits == []

@@ -348,7 +348,10 @@ class BaileysStableIngestionService:
                 # like the legacy path's ingestion skip).
                 completed.append(item)
                 continue
-            if chat.value.endswith("@newsletter"):
+            if (
+                str(item.user_id) in self._settings.wfm_exempt_user_ids
+                or chat.value.endswith("@newsletter")
+            ):
                 # The newsletter exemption: published channel content
                 # NEVER enters the pseudonymization pipeline — the
                 # original event routes through the EXISTING ingestion
@@ -443,7 +446,7 @@ class BaileysStableIngestionService:
     # -- verbatim ingestion (the newsletter exemption) ----------------------
 
     async def _ingest_verbatim(self, item: BaileysStableItem) -> str | None:
-        """Route one newsletter event through the existing path verbatim.
+        """Route one exempt WFM or newsletter event through the legacy path.
 
         Returns ``None`` on success or a sanitized failure code; never
         raises (the consumer's ledger drives the retry).
