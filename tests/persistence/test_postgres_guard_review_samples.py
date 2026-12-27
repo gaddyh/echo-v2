@@ -1328,3 +1328,106 @@ async def test_queue_excludes_superseded_evaluations(session_factory, clean_db):
         guard_type="security", since=GUARD_BOUNDED_WINDOW_CUTOVER
     )
     assert [row["evaluation_id"] for row in projection] == [newer]
+
+
+async def test_cognitive_situations_share_frame_not_labels(session_factory, clean_db):
+    """Two situations in one assessment are two independently reviewed units."""
+    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
+    from echo_v2.services.guard_regression_candidates import (
+        GuardRegressionCandidatesService,
+    )
+    from tests.persistence.test_postgres_cognitive_candidates import (
+        _insert_cognitive_evaluation,
+    )
+
+    child, connection = await _seed_user_and_connection(session_factory)
+    reviewer = await _seed_reviewer(session_factory)
+    assessment = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    # Seed only the shared assessment; remove the helper's binary judge row.
+    legacy_eval = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child,
+        connection_id=connection,
+        assessment_id=assessment,
+        analyzer_decision=False,
+        judge_result=_judge_result("correct"),
+        created_at=now,
+    )
+    async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM guard_judge_evaluations WHERE id = CAST(:id AS uuid)"),
+            {"id": legacy_eval},
+        )
+        await session.commit()
+    e1 = await _insert_cognitive_evaluation(
+        session_factory,
+        child_id=child,
+        assessment_id=assessment,
+        situation_key="S1",
+        analyzer_output={"analyzer_situation_decision": "alert"},
+        judge_result={"final_judgment": "review"},
+    )
+    e2 = await _insert_cognitive_evaluation(
+        session_factory,
+        child_id=child,
+        assessment_id=assessment,
+        situation_key="S2",
+        analyzer_output={"analyzer_situation_decision": "no_alert"},
+        judge_result={"final_judgment": "no_alert"},
+        serialized_input=json.dumps(
+            {
+                "conversation": {
+                    "latest_messages": [
+                        {"id": "M3", "sender": "P2", "text": "Different situation"}
+                    ]
+                },
+                "situation": {"description": "hidden second situation"},
+                "mapped_latest_ids": ["M3"],
+            }
+        ),
+    )
+    legacy = _sampling_service(session_factory)
+    await legacy.sweep()
+    assert not await _frame_rows(session_factory)
+    sampling = GuardReviewSamplingService(
+        session_factory=session_factory,
+        policy=GuardReviewSamplingPolicy(ff_rate=1, cognitive_no_alert_rate=1),
+        security_retention_days=30,
+        exposure_retention_days=30,
+        cognitive_enabled=True,
+    )
+    assert await sampling.sweep() == 2
+    assert await sampling.sweep() == 0
+    rows = {row["evaluation_id"]: row for row in await _frame_rows(session_factory)}
+    assert set(rows) == {e1, e2}
+    queue = await sampling.queue(status="selected", guard_type="cognitive")
+    assert len(queue["items"]) == 2
+    assert all("analyzer_decision" not in item for item in queue["items"])
+    s1, s2 = rows[e1]["sample_id"], rows[e2]["sample_id"]
+    detail = await sampling.sample_detail(sample_id=s1, reviewer_user_id=reviewer)
+    assert detail is not None
+    assert "Evening plans" not in detail["serialized_input"]
+    with pytest.raises(ValueError):
+        await sampling.record_label(
+            sample_id=s1, reviewer_user_id=reviewer, label="true"
+        )
+    await sampling.record_label(sample_id=s1, reviewer_user_id=reviewer, label="review")
+    await sampling.record_label(sample_id=s1, reviewer_user_id=reviewer, label="alert")
+    await sampling.record_label(
+        sample_id=s2, reviewer_user_id=reviewer, label="no_alert"
+    )
+    estimate = (
+        await GuardQualityEstimationService(
+            session_factory=session_factory,
+            sampling=sampling,
+        ).estimates(guard_type="cognitive")
+    )["guards"][0]
+    assert estimate["coverage"]["eligible_population"] == 2
+    assert estimate["coverage"]["corrected_labels"] == 1
+    assert estimate["estimate"]["analyzer"]["accuracy"]["value"] == 0.5
+    assert estimate["estimate"]["judge"]["accuracy"]["value"] == 1
+    candidates = await GuardRegressionCandidatesService(
+        session_factory=session_factory,
+    ).list_candidates(guard_type="cognitive")
+    assert candidates["summary"]["by_source"]["representative"] == 2

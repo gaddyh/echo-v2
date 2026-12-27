@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -55,6 +56,7 @@ from echo_v2.persistence.orm import (
 from echo_v2.services.guard_judges_service import (
     _ALL_JUDGED_EVALUATIONS_CTE,
     _BINARY_ANALYZER_VERSION,
+    cognitive_evaluations_cte,
 )
 
 __all__ = [
@@ -67,6 +69,8 @@ _logger = logging.getLogger("echo_v2.services.guard_review_sampling")
 
 _SWEEP_BATCH_SIZE = 500
 _LABELS = ("true", "false", "insufficient_information")
+COGNITIVE_DECISIONS = ("alert", "no_alert", "review")
+COGNITIVE_LABELS = (*COGNITIVE_DECISIONS, "insufficient_information")
 # Exclusion reasons whose evaluation may still transition (retry or
 # judgment completion) — the sweep keeps re-observing only these rows.
 _TRANSIENT_EXCLUSION_REASONS = (
@@ -96,6 +100,41 @@ GUARD_BOUNDED_WINDOW_CUTOVER = datetime(
 )
 
 
+def _blind_cognitive_input(serialized: str) -> str:
+    data = json.loads(serialized)
+    conversation = data.get("conversation", {})
+    context = conversation.get("context", {})
+    messages = []
+    for section in ("previous_messages", "latest_messages"):
+        for message in conversation.get(section, []):
+            messages.append(
+                {
+                    key: message[key]
+                    for key in (
+                        "id",
+                        "sender",
+                        "text",
+                        "timestamp",
+                        "date",
+                        "time",
+                        "enrichment_status",
+                    )
+                    if key in message
+                }
+            )
+    return json.dumps(
+        {
+            "context": {
+                "chat_type": context.get("chat_type"),
+                "monitored_child_name": context.get("monitored_child_name"),
+            },
+            "messages": messages,
+            "target_message_ids": data.get("mapped_latest_ids") or [],
+        },
+        ensure_ascii=False,
+    )
+
+
 @dataclass(frozen=True)
 class GuardReviewSamplingPolicy:
     """Fixed stratified sampling policy: 100% for any-true strata, FF configurable.
@@ -112,18 +151,39 @@ class GuardReviewSamplingPolicy:
 
     ff_rate: float
     seed: str = "echo-guard-review-sampling-v1"
+    cognitive_no_alert_rate: float = 0.05
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.ff_rate <= 1.0:
             raise ValueError("ff_rate must be between 0 and 1")
+        if not 0.0 < self.cognitive_no_alert_rate <= 1.0:
+            raise ValueError("cognitive no-alert rate must be positive and at most 1")
 
     @property
     def version(self) -> str:
         return f"stratified-v1:ff={self.ff_rate}:seed={self.seed}"
 
+    @property
+    def cognitive_version(self) -> str:
+        return f"cognitive-stratified-v1:nn={self.cognitive_no_alert_rate}:seed={self.seed}"
+
     def inclusion_probability(
         self, *, analyzer_decision: str, judge_decision: str
     ) -> float:
+        if (
+            analyzer_decision in COGNITIVE_DECISIONS
+            or judge_decision in COGNITIVE_DECISIONS
+        ):
+            if (
+                analyzer_decision not in COGNITIVE_DECISIONS
+                or judge_decision not in COGNITIVE_DECISIONS
+            ):
+                raise ValueError("mixed decision domains")
+            return (
+                self.cognitive_no_alert_rate
+                if analyzer_decision == judge_decision == "no_alert"
+                else 1.0
+            )
         if analyzer_decision == "true" or judge_decision == "true":
             return 1.0
         return self.ff_rate
@@ -160,6 +220,7 @@ class GuardReviewFrameDecision:
     # still excluded/undecided). Distinct from evaluation_created_at —
     # see GuardReviewSampleRow.selection_decided_at.
     selection_decided_at: datetime | None
+    situation_key: str = ""
 
 
 class GuardReviewSamplingService:
@@ -173,6 +234,8 @@ class GuardReviewSamplingService:
         security_retention_days: int,
         exposure_retention_days: int,
         newsletter_retention_days: int | None = None,
+        cognitive_enabled: bool = False,
+        cognitive_retention_days: int | None = None,
         sweep_interval_seconds: float = 3600.0,
         batch_size: int = _SWEEP_BATCH_SIZE,
     ) -> None:
@@ -189,6 +252,10 @@ class GuardReviewSamplingService:
                 else exposure_retention_days
             ),
         }
+        self._cognitive_enabled = cognitive_enabled
+        self._cognitive_retention_days = (
+            cognitive_retention_days or exposure_retention_days
+        )
         self._sweep_interval_seconds = sweep_interval_seconds
         self._batch_size = batch_size
 
@@ -306,10 +373,49 @@ class GuardReviewSamplingService:
                 ),
                 params,
             )
-            return [dict(row) for row in result.mappings().all()]
+            rows = [dict(row) for row in result.mappings().all()]
+            if self._cognitive_enabled and len(rows) < limit:
+                cognitive_params = {
+                    "cognitive_since": now
+                    - timedelta(days=self._cognitive_retention_days),
+                    "limit": limit - len(rows),
+                }
+                if processed:
+                    cognitive_params["processed"] = list(processed)
+                cognitive = await session.execute(
+                    text(
+                        cognitive_evaluations_cte()
+                        + """
+                        SELECT l.id::text AS evaluation_id, l.assessment_id::text AS assessment_id,
+                               l.situation_key, l.guard_type, l.created_at,
+                               l.analyzer_decision AS reconciled_analyzer_decision,
+                               l.judge_decision, l.exclusion_reason, l.analyzer_model,
+                               l.analyzer_prompt_version, l.analyzer_version,
+                               l.judge_model, l.judge_prompt_version
+                          FROM latest AS l
+                        """
+                        + anti_join.replace(
+                            "l.guard_type <> 'cognitive'", "l.guard_type = 'cognitive'"
+                        )
+                        + exclusion
+                        + " ORDER BY l.created_at, l.id LIMIT :limit"
+                    ),
+                    cognitive_params,
+                )
+                rows.extend(dict(row) for row in cognitive.mappings().all())
+            return rows
 
     def _frame_decision(self, row: dict[str, Any]) -> GuardReviewFrameDecision:
         exclusion_reason = row["exclusion_reason"]
+        if (
+            row["guard_type"] == "cognitive"
+            and exclusion_reason is None
+            and (
+                row["reconciled_analyzer_decision"] not in COGNITIVE_DECISIONS
+                or row["judge_decision"] not in COGNITIVE_DECISIONS
+            )
+        ):
+            exclusion_reason = "invalid_decision"
         if exclusion_reason is not None:
             return GuardReviewFrameDecision(
                 evaluation_id=row["evaluation_id"],
@@ -328,6 +434,7 @@ class GuardReviewSamplingService:
                 inclusion_probability=None,
                 sampling_policy_version=None,
                 selection_decided_at=None,
+                situation_key=row.get("situation_key", ""),
             )
         analyzer_decision = row["reconciled_analyzer_decision"]
         judge_decision = row["judge_decision"]
@@ -352,8 +459,13 @@ class GuardReviewSamplingService:
             exclusion_reason=None,
             selected=selected,
             inclusion_probability=probability,
-            sampling_policy_version=self._policy.version,
+            sampling_policy_version=(
+                self._policy.cognitive_version
+                if row["guard_type"] == "cognitive"
+                else self._policy.version
+            ),
             selection_decided_at=datetime.now(timezone.utc),
+            situation_key=row.get("situation_key", ""),
         )
 
     async def _record_frame(self, decisions: list[GuardReviewFrameDecision]) -> None:
@@ -364,6 +476,7 @@ class GuardReviewSamplingService:
                 "evaluation_id": decision.evaluation_id,
                 "assessment_id": decision.assessment_id,
                 "guard_type": decision.guard_type,
+                "situation_key": decision.situation_key,
                 "analyzer_decision": decision.analyzer_decision,
                 "judge_decision": decision.judge_decision,
                 "analyzer_model": decision.analyzer_model,
@@ -506,7 +619,7 @@ class GuardReviewSamplingService:
             result = await session.execute(
                 text(
                     """
-                    SELECT sample_id, evaluation_id, assessment_id, guard_type,
+                    SELECT sample_id, evaluation_id, assessment_id, guard_type, situation_key,
                            analyzer_decision, judge_decision,
                            analyzer_model, analyzer_prompt_version,
                            analyzer_version, judge_model,
@@ -519,7 +632,7 @@ class GuardReviewSamplingService:
                         SELECT s.id::text AS sample_id,
                                s.evaluation_id::text AS evaluation_id,
                                s.assessment_id::text AS assessment_id,
-                               s.guard_type, s.analyzer_decision,
+                               s.guard_type, s.situation_key, s.analyzer_decision,
                                s.judge_decision, s.analyzer_model,
                                s.analyzer_prompt_version,
                                s.analyzer_version, s.judge_model,
@@ -530,7 +643,7 @@ class GuardReviewSamplingService:
                                s.evaluation_created_at,
                                s.selection_decided_at, s.created_at,
                                row_number() OVER (
-                                   PARTITION BY s.assessment_id
+                                   PARTITION BY s.guard_type, s.assessment_id, s.situation_key
                                    ORDER BY s.evaluation_created_at DESC,
                                             s.id DESC
                                ) AS rn
@@ -562,6 +675,8 @@ class GuardReviewSamplingService:
         *,
         status: str | None = None,
         guard_type: str | None = None,
+        analyzer_prompt_version: str | None = None,
+        judge_prompt_version: str | None = None,
         limit: int = 50,
         before_created_at: datetime | None = None,
         before_id: str | None = None,
@@ -590,12 +705,14 @@ class GuardReviewSamplingService:
         clauses = [
             "(CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)",
             "(CAST(:status AS text) IS NULL OR status = :status)",
+            "(CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)",
+            "(CAST(:judge_prompt_version AS text) IS NULL OR judge_prompt_version = :judge_prompt_version)",
             "evaluation_created_at >= :architecture_cutover",
             (
                 "id IN ("
                 "  SELECT id FROM ("
                 "    SELECT id, row_number() OVER ("
-                "      PARTITION BY assessment_id"
+                "      PARTITION BY guard_type, assessment_id, situation_key"
                 "      ORDER BY evaluation_created_at DESC, id DESC) AS rn"
                 "    FROM guard_review_samples"
                 "    WHERE evaluation_created_at >= :architecture_cutover"
@@ -624,6 +741,8 @@ class GuardReviewSamplingService:
                 {
                     "guard_type": guard_type,
                     "status": status,
+                    "analyzer_prompt_version": analyzer_prompt_version,
+                    "judge_prompt_version": judge_prompt_version,
                     "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                     "before_created_at": before_created_at,
                     "before_id": before_id,
@@ -662,14 +781,28 @@ class GuardReviewSamplingService:
                 "created_at": rows[-1]["evaluation_created_at"].isoformat(),
                 "id": rows[-1]["sample_id"],
             }
-        stats = await self.stats()
+        stats = (
+            await self.stats(
+                guard_type=guard_type,
+                analyzer_prompt_version=analyzer_prompt_version,
+                judge_prompt_version=judge_prompt_version,
+            )
+            if guard_type or analyzer_prompt_version or judge_prompt_version
+            else await self.stats()
+        )
         return {
             "items": items,
             "next_cursor": next_cursor,
             "stats": stats,
         }
 
-    async def stats(self) -> dict[str, Any]:
+    async def stats(
+        self,
+        *,
+        guard_type: str | None = None,
+        analyzer_prompt_version: str | None = None,
+        judge_prompt_version: str | None = None,
+    ) -> dict[str, Any]:
         """Frame counters over the eligible population.
 
         The queue, coverage and estimator share the eligible population —
@@ -685,21 +818,27 @@ class GuardReviewSamplingService:
                     """
                     WITH eligible AS (
                         SELECT id, status, human_label FROM (
-                            SELECT s.id, s.status, s.human_label,
+                            SELECT s.id, s.status, s.human_label, s.guard_type, s.analyzer_prompt_version, s.judge_prompt_version,
                                    row_number() OVER (
-                                       PARTITION BY s.assessment_id
+                                       PARTITION BY s.guard_type, s.assessment_id, s.situation_key
                                        ORDER BY s.evaluation_created_at DESC,
                                                 s.id DESC
                                    ) AS rn
                             FROM guard_review_samples s
                             WHERE s.evaluation_created_at
                                   >= :architecture_cutover
-                        ) ranked WHERE ranked.rn = 1
+                         ) ranked WHERE ranked.rn = 1
+                          AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
+                          AND (CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)
+                          AND (CAST(:judge_prompt_version AS text) IS NULL OR judge_prompt_version = :judge_prompt_version)
                     )
                     SELECT TRUE AS pre_cutover, status,
                            coalesce(human_label, '') AS label, count(*) AS count
                     FROM guard_review_samples
                     WHERE evaluation_created_at < :architecture_cutover
+                      AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
+                      AND (CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)
+                          AND (CAST(:judge_prompt_version AS text) IS NULL OR judge_prompt_version = :judge_prompt_version)
                     GROUP BY status, coalesce(human_label, '')
                     UNION ALL
                     SELECT FALSE, status, coalesce(human_label, ''),
@@ -708,13 +847,21 @@ class GuardReviewSamplingService:
                     GROUP BY status, coalesce(human_label, '')
                     """
                 ),
-                {"architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER},
+                {
+                    "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
+                    "guard_type": guard_type,
+                    "analyzer_prompt_version": analyzer_prompt_version,
+                    "judge_prompt_version": judge_prompt_version,
+                },
             )
             rows = [dict(row) for row in result.mappings().all()]
         counters: dict[str, int] = {
             "selected_pending": 0,
             "reviewed_true": 0,
             "reviewed_false": 0,
+            "reviewed_alert": 0,
+            "reviewed_no_alert": 0,
+            "reviewed_review": 0,
             "reviewed_insufficient_information": 0,
             "expired": 0,
             "not_selected": 0,
@@ -748,6 +895,9 @@ class GuardReviewSamplingService:
         reviewed = (
             counters["reviewed_true"]
             + counters["reviewed_false"]
+            + counters["reviewed_alert"]
+            + counters["reviewed_no_alert"]
+            + counters["reviewed_review"]
             + counters["reviewed_insufficient_information"]
         )
         # Expiration is a review outcome, not a reversal of selection —
@@ -764,6 +914,36 @@ class GuardReviewSamplingService:
             + counters["pre_cutover_expired"]
         )
         return counters
+
+    async def record_cognitive_exposure(
+        self, *, assessment_ids: list[str], reviewer_user_id: str
+    ) -> None:
+        """Audit identified Cognitive model output before returning an investigation list.
+
+        An assessment-level disclosure conservatively exposes all its situations.
+        Do not record the blind review surface here.
+        """
+        if not assessment_ids:
+            return
+        async with self._session_factory() as session:
+            await session.execute(
+                text("""
+                INSERT INTO guard_judge_review_events
+                    (evaluation_id, reviewer_user_id, event_type)
+                SELECT j.id, CAST(:reviewer AS uuid), 'snapshot_viewed'
+                FROM guard_judge_evaluations j
+                WHERE j.guard_type = 'cognitive'
+                  AND j.assessment_id::text = ANY(CAST(:ids AS text[]))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM guard_judge_review_events e
+                    WHERE e.evaluation_id = j.id AND e.sample_id IS NULL
+                      AND e.event_type = 'snapshot_viewed'
+                      AND e.reviewer_user_id = CAST(:reviewer AS uuid)
+                  )
+            """),
+                {"ids": sorted(set(assessment_ids)), "reviewer": reviewer_user_id},
+            )
+            await session.commit()
 
     async def sample_detail(
         self, *, sample_id: str, reviewer_user_id: str
@@ -820,7 +1000,11 @@ class GuardReviewSamplingService:
                 "guard_type": row.guard_type,
                 "status": row.status,
                 "evaluation_created_at": row.evaluation_created_at.isoformat(),
-                "serialized_input": evaluation.serialized_input,
+                "serialized_input": (
+                    _blind_cognitive_input(evaluation.serialized_input)
+                    if row.guard_type == "cognitive"
+                    else evaluation.serialized_input
+                ),
             }
 
     async def record_label(
@@ -849,7 +1033,7 @@ class GuardReviewSamplingService:
         reconciliation it triggers commit atomically — a crash between
         the two can never leave a superseded approval un-marked.
         """
-        if label not in _LABELS:
+        if label not in (*_LABELS, *COGNITIVE_DECISIONS):
             raise ValueError("invalid human label")
         payload = self._auxiliary_payload(category, child_role)
         now = datetime.now(timezone.utc)
@@ -904,6 +1088,15 @@ class GuardReviewSamplingService:
         if row is None or row.status in ("not_selected", "excluded"):
             await rollback()
             return None
+        allowed = COGNITIVE_LABELS if row.guard_type == "cognitive" else _LABELS
+        if label not in allowed:
+            await rollback()
+            raise ValueError("invalid human label for guard type")
+        if row.guard_type == "cognitive" and payload:
+            await rollback()
+            raise ValueError(
+                "cognitive representative labels do not carry legacy auxiliary labels"
+            )
         if payload:
             error = validate_representative_auxiliary_labels(
                 row.guard_type,

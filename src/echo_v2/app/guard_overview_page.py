@@ -216,6 +216,8 @@ tr.clickable:hover td{background:#f3f8ff}
 <div class="toolbar">
 <label for="quality-period-select" title="Independent of the dashboard period — the estimation population always starts at the 50-message architecture cutover">Estimation period</label>
 <select id="quality-period-select" title="Reporting period for these estimates only — the estimation population always starts at the 50-message bounded-window architecture cutover (2026-12-12)"><option value="all" selected>Since 50-message architecture cutover</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select>
+<label id="quality-guard-control" hidden>Analyzer <select id="quality-guard-select"><option value="cognitive">Cognitive</option><option value="newsletter">Newsletter · current version</option></select></label>
+<label id="quality-version-control" hidden>Prompt pair <select id="quality-version-select"><option value="">All retained versions</option></select></label>
 <button type="button" class="btn" id="review-next" title="Open the oldest pending blind review from the FIFO sample queue">Review next sample</button>
 <span class="tiny" id="review-next-meta"></span>
 </div>
@@ -517,8 +519,19 @@ function renderDetail(overview){
 }
 function renderQuality(data){
   const guards=data?.guards||[];
+  const cognitive=guards.find(g=>g.guard_type==='cognitive');
+  if(cognitive){
+    const versions=cognitive.coverage?.version_mix||[];
+    const control=$('quality-version-select');
+    const selection=control.value;
+    if(!selection){
+      control.innerHTML='<option value="">All retained versions</option>'+versions.map(v=>`<option value="${esc(JSON.stringify([v.analyzer_prompt_version,v.judge_prompt_version]))}">${esc(v.analyzer_prompt_version)} / ${esc(v.judge_prompt_version)}</option>`).join('');
+    }
+    $('quality-version-control').hidden=!selection&&versions.length<2;
+  }else{$('quality-version-control').hidden=true;}
+
   const ci=m=>!m||m.value===null||m.value===undefined?'<span class="na">N/A</span>':`${pct(m.value)} <span class="tiny">[${m.ci_low===null||m.ci_low===undefined?'—':(100*m.ci_low).toFixed(1)}–${m.ci_high===null||m.ci_high===undefined?'—':(100*m.ci_high).toFixed(1)}%]</span>`;
-  const count=m=>!m||m.value===null||m.value===undefined?'<span class="na">N/A</span>':`${num(m.value,1)} <span class="tiny">[${m.ci_low===null||m.ci_low===undefined?'—':(100*m.ci_low).toFixed(1)}–${m.ci_high===null||m.ci_high===undefined?'—':(100*m.ci_high).toFixed(1)}]</span>`;
+  const count=m=>!m||m.value===null||m.value===undefined?'<span class="na">N/A</span>':`${num(m.value,1)} <span class="tiny">[${m.ci_low===null||m.ci_low===undefined?'—':m.ci_low.toFixed(1)}–${m.ci_high===null||m.ci_high===undefined?'—':m.ci_high.toFixed(1)}]</span>`;
   const componentBlock=(name,c)=>{
     const cm=c.confusion_matrix||{};
     const direct=c.direct_observed||{};
@@ -541,6 +554,13 @@ function renderQuality(data){
     </tbody></table></div>
     <p class="tiny">Direct human-reviewed observations (no correction): ${num(direct.agreement)} agree · ${num(direct.disagreement)} disagree · ${num(direct.insufficient)} insufficient information, over ${num(direct.binary_labels)} binary blind labels. Insufficient-information labels are never counted as false; metrics condition on determinable ground truth.</p></div>`
   };
+  const cognitiveBlock=(name,c)=>{
+    const categories=['alert','no_alert','review'];
+    return `<div class="detail"><summary>${esc(name)} · three-way PPI (95% CI)</summary>
+    <div class="metrics"><div class="metric"><span class="klabel">Three-way accuracy</span><strong>${ci(c.accuracy)}</strong></div>
+    ${categories.map(k=>`<div class="metric"><span class="klabel">${esc(k)} precision</span><strong>${ci(c.classes?.[k]?.precision)}</strong></div><div class="metric"><span class="klabel">${esc(k)} recall</span><strong>${ci(c.classes?.[k]?.recall)}</strong></div>`).join('')}</div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Predicted / Human</th>${categories.map(k=>`<th>${esc(k)}</th>`).join('')}</tr></thead><tbody>${categories.map(k=>`<tr><th>${esc(k)}</th>${categories.map(t=>`<td>${count(c.confusion_matrix?.[k]?.[t])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`;
+  };
   const statePill=s=>s==='complete'?'<span class="pill ok">complete</span>':s==='preliminary'?'<span class="pill warning">preliminary</span>':s==='unsupported'?'<span class="pill critical">unsupported</span>':'<span class="pill na">unavailable</span>';
   // Reviewed samples contributing to the SELECTED estimation period (the
   // coverage counters below are per guard; these aggregate the section).
@@ -560,6 +580,7 @@ function renderQuality(data){
     <div class="counters">
     <div class="chip">Production assessments<b>${num(cov.assessments)}</b></div>
     <div class="chip">Judged assessments<b>${num(cov.judged_assessments)}</b></div>
+    ${g.guard_type==='cognitive'?`<div class="chip">Completed production situations<b>${num(cov.completed_situations)}</b></div><div class="chip">Enrolled situations in cohort<b>${num(cov.enrolled_situations)}</b></div>`:''}
     <div class="chip">Eligible pairs (frame)<b>${num(cov.eligible_pairs)}</b></div>
     <div class="chip">Eligible population (live)<b>${num(cov.eligible_population)}</b></div>
     <div class="chip">Missing from frame (sweep lag)<b>${num(cov.frame_missing)}</b></div>
@@ -570,29 +591,41 @@ function renderQuality(data){
     <div class="chip">Pre-cutover selected (architecture-restricted)<b>${num(cov.pre_cutover_selected)}</b></div>
     <div class="chip">Insufficient-information labels<b>${num(cov.insufficient_information_labels)}</b></div>
     <div class="chip">Post-reveal corrections (estimator keeps the blind label)<b>${num(cov.corrected_labels)}</b></div>
-    <div class="chip">Excluded for prior exposure (non-response)<b>${num(cov.prior_exposure_excluded)}</b></div>
+    <div class="chip">${g.guard_type==='cognitive'?'Non-blind or missing initial label':'Excluded for prior exposure (non-response)'}<b>${num(cov.prior_exposure_excluded)}</b></div>
     </div>
-    <details class="metric-note" data-note-key="quality-${esc(g.guard_type)}"${metricNoteOpen(`quality-${g.guard_type}`)}><summary>About the sampling population</summary><p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit; superseded evaluations never enter the queue. Operational exclusions (never counted as errors): ${exclusions}.</p>
+    <details class="metric-note" data-note-key="quality-${esc(g.guard_type)}"${metricNoteOpen(`quality-${g.guard_type}`)}><summary>About the sampling population</summary><p class="tiny">Population: ${g.guard_type==='cognitive'?'eligible retained Cognitive situations (latest judgment per assessment and situation)':'eligible binary analyzer–judge pairs (latest judgment per assessment)'} created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit; superseded evaluations never enter the queue. Operational exclusions (never counted as errors): ${exclusions}.</p>
     <p class="tiny">Strata (analyzer/judge, census — reviewed): ${strata}. Version mix: ${versions}. Sampling policies: ${(cov.sampling_policy_versions||[]).map(esc).join(', ')||'—'}.</p>
     ${est.assumption?`<p class="caption">${esc(est.assumption)}</p>`:''}</details>
-    ${componentBlock('Analyzer',est.analyzer||{})}
-    ${componentBlock('Judge',est.judge||{})}
+    ${(g.guard_type==='cognitive'?cognitiveBlock:componentBlock)('Analyzer',est.analyzer||{})}
+    ${(g.guard_type==='cognitive'?cognitiveBlock:componentBlock)('Judge',est.judge||{})}
+    ${g.guard_type==='cognitive'?`<p class="tiny">Insufficient information (estimated): ${ci(est.insufficient_information)} · Unlabeled strata: ${esc((est.empty_cells||[]).join(', ')||'none')}</p>`:''}
     </div>`
   }).join(''):'<p class="empty">Quality estimates are unavailable.</p>');
+}
+let qualityCognitiveMode=false;
+function qualityScope(){
+  if(!qualityCognitiveMode)return '';
+  const guard=$('quality-guard-select').value||'cognitive';
+  let scope='&guard_type='+encodeURIComponent(guard)+(guard==='newsletter'?'&analyzer_prompt_version=current':'');
+  if(guard==='cognitive'&&$('quality-version-select').value){
+    const [a,j]=JSON.parse($('quality-version-select').value);
+    scope+='&analyzer_prompt_version='+encodeURIComponent(a)+'&judge_prompt_version='+encodeURIComponent(j);
+  }
+  return scope;
 }
 async function loadQualityEstimates(seq){
   // The estimation period is this section's own selector (default: the
   // bounded-window architecture era — the review queue's population), never
   // the dashboard-wide period selector.
-  const r=await fetch('/api/debug/guard/admin/quality-estimates?period='+$('quality-period-select').value);
-  if(!r.ok){if(seq===statsSeq)renderQuality(null);return}
+  const r=await fetch('/api/debug/guard/admin/quality-estimates?period='+$('quality-period-select').value+qualityScope()).catch(()=>null);
+  if(!r||!r.ok){if(seq===statsSeq)renderQuality(null);return}
   const d=await r.json();
   if(seq!==statsSeq)return;
   renderQuality(d);
 }
 async function reviewNextSample(){
   const meta=$('review-next-meta');if(meta)meta.textContent='';
-  const r=await fetch('/api/debug/guard/admin/review-samples?status=selected&limit=1');
+  const r=await fetch('/api/debug/guard/admin/review-samples?status=selected&limit=1'+qualityScope());
   if(!r.ok){if(meta)meta.textContent='Review queue unavailable.';return}
   const d=await r.json();
   const next=(d.items||[])[0];
@@ -842,7 +875,12 @@ function renderOverviewDiscovery(d){
       loadJudgeAgreement();
     }
   }
-  $('quality').hidden=cognitiveMode;
+  $('quality').hidden=false;
+  $('quality-guard-control').hidden=!cognitiveMode;
+  if(qualityCognitiveMode!==cognitiveMode){
+    qualityCognitiveMode=cognitiveMode;
+    loadQualityEstimates(++statsSeq);
+  }
   // The centralized learning section exists only in cognitive modes;
   // legacy modes keep the original candidate-only presentation.
   $('learning-body').hidden=!cognitiveMode;
@@ -1234,6 +1272,8 @@ $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.
 guardReviewBindClose(()=>{$('quality-review-detail').hidden=true});
 bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadQualityEstimates(stats)});
 $('judge-period').onchange=()=>{$('incident-browser').hidden=true;$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;loadAll()};
+$('quality-guard-select').onchange=()=>{$('quality-version-select').value='';const stats=++statsSeq;loadQualityEstimates(stats)};
+$('quality-version-select').onchange=()=>{const stats=++statsSeq;loadQualityEstimates(stats)};
 $('quality-period-select').onchange=()=>{const stats=++statsSeq;renderPeriodBadges();loadQualityEstimates(stats)};
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-source-filter').onchange=()=>loadRegressionCandidates();

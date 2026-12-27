@@ -2035,3 +2035,35 @@ chat) scope. The Phase 2A registry is the single persistent namespace:
   historical identity prompt byte-identically (frozen hash pinned).
 - The former Phase 2B external-entity (E) registry is removed from the
   production path (tables remain for rollback; nothing reads them).
+
+### Cognitive representative review and PPI
+
+Cognitive extends the existing representative-review frame, audit events and
+Gold-candidate lifecycle rather than creating a second workflow. The frame unit
+is the latest judge evaluation for each (assessment, situation key). Its
+stratum is the analyzer and judge policy outcome (alert / no_alert / review).
+The ordinary no_alert/no_alert cell is sampled at 5% by default; the eight
+other cells are sampled at 100%. This is not a 5% cap on the entire population.
+Selection is deterministic and immutable; the stored policy and probability
+identify the sampling design.
+
+Enable with the existing master GUARD_REVIEW_SAMPLING_ENABLED and the
+default-off GUARD_REVIEW_SAMPLING_COGNITIVE_ENABLED after migration 0101 and CI.
+The optional GUARD_REVIEW_SAMPLING_COGNITIVE_NO_ALERT_RATE must be positive.
+The first blind label drives estimation, while corrected labels feed the
+existing Gold approval lifecycle. Cognitive review displays only the isolated
+source conversation with mapped target message IDs before the decision is
+revealed. Investigation output exposure is audited at assessment scope;
+exposure before the first label and missing first-label events are excluded
+from PPI. Historical disclosures outside the audited surfaces cannot be
+retroactively proven absent.
+
+The quality endpoint estimates three-class performance conditional on
+determinable human annotations, with approximate 95% intervals and an explicit
+insufficient-information rate. Incomplete frames, unobserved nonempty cells
+and mixed prompt or policy cohorts suppress point estimates. Non-response
+otherwise requires conditional representativeness within the agreement cell.
+The quality page supports a separate current Newsletter V2 cohort. This is
+quality of retained judged, extracted situations, not end-to-end discovery
+recall: harms and situations the discovery stage never extracted require a
+separate independent raw-window evaluation.
