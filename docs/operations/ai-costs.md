@@ -144,6 +144,13 @@ for where these numbers are rendered).
   the breakpoint, with no implicit writes or cached-response behavior.
   Probe eligibility, actual read/write cost and Gold behavior before
   enabling; short or varying prefixes may not benefit.
+- `GUARD_COGNITIVE_DISABLE_AUTOMATIC_CACHE` (default `false`) opts only the
+  Cognitive Analyzer provider into explicit mode with zero breakpoints.
+  This suppresses automatic cache writes without changing instructions, input,
+  schema or model. The existing explicit static-prefix opt-in takes precedence
+  if enabled; newsletter, pseudonymization and judges retain their own policies.
+  Rollback: set the new flag to `false`. Monitor reported zero versus NULL
+  writes, provider errors, costs and cognitive outcomes after activation.
 - `NULL cached_tokens` means the provider reported no cache telemetry —
   distinct from a reported `0` (cache miss). Keep the distinction
   end-to-end; missing telemetry renders N/A in reports, never zero.
