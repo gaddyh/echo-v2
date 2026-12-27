@@ -332,10 +332,12 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
 
 #: The canonical chat server suffixes (WhatsApp namespaces — see the
 #: Phase 2A registry's supported server sets). All are valid opaque
-#: chat-id suffixes, including the dotless ``lid``, ``bot`` and
-#: ``newsletter`` (an ``@bot`` suffix marks an AI-assistant chat).
+#: chat-id suffixes, including the dotless ``lid``, ``bot``,
+#: ``newsletter`` and ``broadcast`` (an ``@bot`` suffix marks an
+#: AI-assistant chat; a ``@broadcast`` suffix marks an incoming
+#: broadcast-list chat).
 _CHAT_SERVERS = frozenset(
-    {"s.whatsapp.net", "c.us", "lid", "bot", "g.us", "newsletter"}
+    {"s.whatsapp.net", "c.us", "lid", "bot", "g.us", "newsletter", "broadcast"}
 )
 
 
@@ -348,8 +350,9 @@ def pseudonymized_chat_id(scope: str, server: str) -> str:
     opaque, stable per (child, chat) and structurally re-derivable into
     the registry scope at any later point (the derived-text boundary
     needs it after ingestion). The server suffix is preserved verbatim
-    (``s.whatsapp.net`` / ``lid`` / ``bot`` / ``g.us`` / ``newsletter``
-    — including the dotless namespaces) so every downstream
+    (``s.whatsapp.net`` / ``lid`` / ``bot`` / ``g.us`` /
+    ``newsletter`` / ``broadcast`` — including the dotless namespaces)
+    so every downstream
     suffix-based branch (newsletter routing, group detection, bot-chat
     detection, display precedence) keeps working unchanged.
     """
@@ -867,14 +870,17 @@ class WahaStableIngestionService:
         Authoritative GOWS ``Info.Sender`` only — never inferred from
         display names. A private (1:1) chat's remote party IS the chat
         identity, so a missing sender falls back to the chat JID (an
-        exact counterpart equivalence, not a guess); groups have no
-        fallback (a missing sender cannot be attributed). Newsletter
-        chats never reach this method (the newsletter exemption —
-        published channel content requires no participant identity).
-        Malformed or unsupported values hold the message.
+        exact counterpart equivalence, not a guess); groups and
+        broadcast lists have no fallback (a missing sender cannot be
+        attributed — the group/list identifier is never a person).
+        Newsletter chats never reach this method (the newsletter
+        exemption — published channel content requires no participant
+        identity). Malformed or unsupported values hold the message.
         """
         raw = fields.sender_id
-        if raw is None and not canonical_chat.endswith(("@g.us", "@newsletter")):
+        if raw is None and not canonical_chat.endswith(
+            ("@g.us", "@newsletter", "@broadcast")
+        ):
             raw = canonical_chat
         identity = canonicalize_participant_identity(raw)
         if identity.status != "resolved" or identity.value is None:

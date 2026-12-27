@@ -187,7 +187,8 @@ class TestWahaCompatContract(unittest.TestCase):
         cases = [
             ("972508765432-1580000000@g.us", "resolved"),  # legacy group
             ("867051314767696@bot", "resolved"),  # @bot namespace
-            ("status@broadcast", "invalid"),
+            ("1234567890@broadcast", "resolved"),  # incoming broadcast list
+            ("status@broadcast", "invalid"),  # status posts stay G9's call
             ("1234567890@msgr", "invalid"),
         ]
         for raw, status in cases:
