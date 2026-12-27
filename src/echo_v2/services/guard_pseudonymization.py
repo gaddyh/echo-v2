@@ -149,7 +149,7 @@ _logger = logging.getLogger("echo_v2.services.guard_pseudonymization")
 #: Service (adapter) version — bumped when this module's mapping or
 #: contract changes. The detection prompt/plan semantics are the
 #: pinned package's own ``identity-pseudonymization-v3`` version.
-GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.3"
+GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-27.1"
 
 #: The monitored-child sender marker on request messages (mapped to
 #: the envelope form ``"<child name> (monitored child)"`` — the exact
@@ -251,7 +251,9 @@ def load_guard_pseudonymization_settings(
         source.get(GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV) or ""
     ).strip()
     try:
-        context_message_limit = int(context_raw) if context_raw else MAX_CONTEXT_MESSAGES
+        context_message_limit = (
+            int(context_raw) if context_raw else MAX_CONTEXT_MESSAGES
+        )
     except ValueError as exc:
         raise ValueError(
             f"invalid {GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV}: expected integer"

@@ -20,6 +20,7 @@ provider — no network, no production model calls, CI-safe:
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -1401,11 +1402,12 @@ def test_build_service_uses_the_pinned_provider() -> None:
     client = httpx.AsyncClient()
     service = build_guard_pseudonymization_service(
         client,
-        GuardPseudonymizationSettings(model="factory-model"),
+        GuardPseudonymizationSettings(model="factory-model", context_message_limit=0),
         api_key="key",
         hmac_secret=SECRET,
     )
     assert service.model == "factory-model"
+    assert service._context_message_limit == 0
     # The provider is the pinned package's own (never an SDK/traced client).
     assert type(service._detector.provider) is OpenAIProvider
 
