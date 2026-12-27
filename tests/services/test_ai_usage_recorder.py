@@ -13,6 +13,7 @@ from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
     UsagePayload,
+    extract_cache_usage,
 )
 from echo_v2.services.reporting.pricing_service import PricingService
 
@@ -24,6 +25,18 @@ def _make_recorder(repo: AsyncMock | None = None) -> AiUsageRecorder:
         repo=repo or AsyncMock(),
         pricing=PricingService(),
     )
+
+
+async def test_normalized_cache_telemetry_preserves_zero_and_missing() -> None:
+    from types import SimpleNamespace
+
+    assert extract_cache_usage(
+        SimpleNamespace(cached_input_tokens=0, cache_write_tokens=1024)
+    ) == (0, {"cache_write_tokens": 1024})
+    assert extract_cache_usage(
+        SimpleNamespace(cached_input_tokens=1024, cache_write_tokens=0)
+    ) == (1024, {"cache_write_tokens": 0})
+    assert extract_cache_usage(SimpleNamespace()) == (None, {})
 
 
 async def test_record_token_success_measured_usage_priced() -> None:

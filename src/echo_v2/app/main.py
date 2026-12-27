@@ -1419,6 +1419,9 @@ def create_app() -> FastAPI:
                     api_key=os.environ.get("OPENAI_API_KEY", "")
                     or "dummy-key-for-boot",
                     model=cognitive_model,
+                    prompt_caching=_guard_judge_flag(
+                        "GUARD_COGNITIVE_PROMPT_CACHING_ENABLED"
+                    ),
                 ),
                 model=cognitive_model,
                 timeout_seconds=cognitive_timeout_seconds,
@@ -1548,6 +1551,9 @@ def create_app() -> FastAPI:
                     api_key=os.environ.get("OPENAI_API_KEY", "")
                     or "dummy-key-for-boot",
                     model=newsletter_v2_model,
+                    prompt_caching=_guard_judge_flag(
+                        "GUARD_NEWSLETTER_V2_PROMPT_CACHING_ENABLED"
+                    ),
                 ),
                 ai_usage_recorder,
             ),

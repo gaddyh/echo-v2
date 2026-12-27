@@ -3699,8 +3699,8 @@ class OpsCenterService:
         """Cognitive Analyzer per-stage usage, costs and outcomes.
 
         One ``guard_cognitive_stage`` ledger row exists per actual model
-        call (priced; ``cached_tokens`` is NULL — the provider interface
-        reports no cache telemetry, unknown not zero); the non-billable
+        call (priced; cached tokens are populated only when the provider
+        reports them, otherwise NULL); the non-billable
         ``guard_cognitive`` marker rows carry the batch dimensions
         (end-to-end latency, policy outcome, failure codes). Stage metrics
         are call-level; batch latency comes from the marker rows only —
@@ -3868,9 +3868,9 @@ class OpsCenterService:
                 "(guard_cognitive_stage rows, priced); batch metrics come from "
                 "the non-billable guard_cognitive marker rows — end-to-end "
                 "batch latency is the marker's duration (stages run in "
-                "parallel and are never summed). cached_tokens is NULL: the "
-                "cognitive provider interface reports no cached-token "
-                "telemetry (unknown, not zero). unknown_token_calls counts "
+                "parallel and are never summed). cached_tokens is provider-reported; "
+                "historical or missing telemetry is NULL (unknown, not zero). "
+                "unknown_token_calls counts "
                 "calls whose token usage is unknown (failed calls priced "
                 "via fallback assumptions — estimates, not measurements). "
                 "Retries are not separately countable: no stable batch "

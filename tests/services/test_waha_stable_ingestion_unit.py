@@ -210,6 +210,8 @@ class _PlansProvider:
                 "model": "unit-model",
                 "input_tokens": 3,
                 "output_tokens": 2,
+                "cached_input_tokens": 1,
+                "cache_write_tokens": 0,
             },
         )()
 
@@ -253,7 +255,15 @@ async def test_derived_text_pseudonymizer_happy_path() -> None:
             ]
         }
     )
+    class Recorder:
+        def __init__(self) -> None:
+            self.rows: list[Any] = []
+
+        async def record(self, context: Any, payload: Any) -> None:
+            self.rows.append((context, payload))
+
     registry = _FakeIdentityRegistry()
+    recorder = Recorder()
     transform = DerivedTextPseudonymizer(
         identity_registry=registry,
         messages=InMemoryMessageRepository(),
@@ -262,8 +272,16 @@ async def test_derived_text_pseudonymizer_happy_path() -> None:
             provider, model="unit-model", hmac_secret=SECRET
         ),
         hmac_secret=SECRET,
+        ai_usage=recorder,
     )
     result = await transform(_derived_message(), "שלומי אמר שהוא בא")
+    assert len(recorder.rows) == 1
+    usage_context, usage = recorder.rows[0]
+    assert usage_context.operation == "guard_pseudonymization"
+    assert usage.cached_tokens == 1
+    assert usage.usage_details["cache_write_tokens"] == 0
+    assert usage.usage_details["calls"] == 1
+    assert usage.usage_details["derived_text"] is True
     assert result == "P1 אמר שהוא בא"
     # The staged E state committed (the enrichment write is separate and
     # idempotent — a retry reproduces the same labels).

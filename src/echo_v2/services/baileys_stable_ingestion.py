@@ -132,6 +132,7 @@ from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
     UsagePayload,
+    extract_cache_usage,
 )
 from echo_v2.services.waha_stable_ingestion import (
     ChildNameResolver,
@@ -936,6 +937,7 @@ class BaileysStableIngestionService:
         if self._ai_usage is None or result.calls == 0:
             return
         try:
+            cached_tokens, cache_details = extract_cache_usage(result)
             await self._ai_usage.record(
                 UsageContext(
                     operation="guard_pseudonymization",
@@ -949,6 +951,7 @@ class BaileysStableIngestionService:
                     status="success" if result.status == "ready" else "error",
                     prompt_tokens=result.input_tokens,
                     completion_tokens=result.output_tokens,
+                    cached_tokens=cached_tokens,
                     total_tokens=(
                         (result.input_tokens or 0) + (result.output_tokens or 0)
                         if (
@@ -960,6 +963,7 @@ class BaileysStableIngestionService:
                     duration_ms=result.latency_ms,
                     error_type=result.failure_code,
                     usage_details={
+                        **cache_details,
                         "pseudonymization_status": result.status,
                         "service_version": result.service_version,
                         "calls": result.calls,

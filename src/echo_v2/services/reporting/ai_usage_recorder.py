@@ -145,7 +145,8 @@ def extract_cached_tokens(usage: Any) -> int | None:
     and the Responses API ``usage.input_tokens_details.cached_tokens``;
     Gemini reports ``usage_metadata.cached_content_token_count``; Anthropic-style
     payloads report ``cache_read_input_tokens``. A normalized carrier may also
-    expose a top-level ``cached_tokens`` attribute. Returns ``None`` when the
+    expose a top-level ``cached_tokens`` or ``cached_input_tokens`` attribute.
+    Returns ``None`` when the
     provider did not report cache telemetry — distinct from a reported ``0``.
     """
     if usage is None:
@@ -158,6 +159,7 @@ def extract_cached_tokens(usage: Any) -> int | None:
         _usage_attr(usage, "cached_content_token_count"),
         _usage_attr(usage, "cache_read_input_tokens"),
         _usage_attr(usage, "cached_tokens"),
+        _usage_attr(usage, "cached_input_tokens"),
     ):
         parsed = _usage_int(value)
         if parsed is not None:
@@ -181,6 +183,7 @@ def extract_cache_write_tokens(usage: Any) -> int | None:
         _usage_attr(details, "cache_write_tokens"),
         _usage_attr(responses_details, "cache_write_tokens"),
         _usage_attr(usage, "cache_creation_input_tokens"),
+        _usage_attr(usage, "cache_write_tokens"),
     ):
         parsed = _usage_int(value)
         if parsed is not None:

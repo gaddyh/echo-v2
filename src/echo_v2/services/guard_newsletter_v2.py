@@ -110,7 +110,7 @@ _logger = logging.getLogger("echo_v2.services.guard_newsletter_v2")
 #: from the installed pin.
 #: f7b1019 layers the high-precision Newsletter V2 v0.3.2 prompt on
 #: d386fa7 without changing cognitive or identity runtime code.
-NEWSLETTER_V2_PACKAGE_REVISION = "81be93666c5fd15ddd35f679b9a70b21d7e5071d"
+NEWSLETTER_V2_PACKAGE_REVISION = "a2c67a7c9a2f4d458c67da2fe4d7659d2b6f525f"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 NEWSLETTER_V2_ANALYZER_VERSION = "2026-12-24.1"
@@ -196,6 +196,7 @@ class RecordingNewsletterProvider:
         from echo_v2.services.reporting.ai_usage_recorder import (
             UsageContext,
             UsagePayload,
+            extract_cache_usage,
         )
 
         invocation_id = uuid4()
@@ -224,6 +225,7 @@ class RecordingNewsletterProvider:
                 ),
             )
             raise
+        cached_tokens, cache_details = extract_cache_usage(completion)
         await self._record(
             UsageContext(
                 operation="guard_newsletter_v2",
@@ -236,6 +238,8 @@ class RecordingNewsletterProvider:
                 status=AiUsageStatus.SUCCESS,
                 prompt_tokens=completion.input_tokens,
                 completion_tokens=completion.output_tokens,
+                cached_tokens=cached_tokens,
+                usage_details=cache_details,
                 total_tokens=(
                     (completion.input_tokens or 0) + (completion.output_tokens or 0)
                     or None
