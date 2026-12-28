@@ -334,7 +334,7 @@ class GuardReviewSamplingService:
             return decisions
         from echo_v2.services.guard_newsletter_v2 import NEWSLETTER_V2_PROMPT_VERSION
 
-        groups: dict[tuple[str, ...], list[int]] = {}
+        groups: dict[tuple[str, str, str, str, str, str], list[int]] = {}
         for index, decision in enumerate(decisions):
             if decision.exclusion_reason is not None or not (
                 decision.guard_type == "cognitive"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, HTTPException, Path, Query
@@ -56,6 +56,12 @@ from echo_v2.services.ops_health_rules import OpsHealthRules
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 
 _SESSION_COOKIE = "wls"
+
+
+class _ReviewQueueFilters(TypedDict, total=False):
+    analyzer_prompt_version: str
+    judge_prompt_version: str
+    since: datetime
 
 
 class GuardCognitiveStageCorrectionRequest(BaseModel):
@@ -1039,22 +1045,15 @@ def build_guard_operations_router(
             )
 
             analyzer_prompt_version = NEWSLETTER_V2_PROMPT_VERSION
+        filters: _ReviewQueueFilters = {}
+        if judge_prompt_version:
+            filters["judge_prompt_version"] = judge_prompt_version
+        if analyzer_prompt_version:
+            filters["analyzer_prompt_version"] = analyzer_prompt_version
+        if period is not None:
+            filters["since"] = period_since(period, datetime.now(timezone.utc))
         result = await guard_review_sampling.queue(
-            **(
-                {"judge_prompt_version": judge_prompt_version}
-                if judge_prompt_version
-                else {}
-            ),
-            **(
-                {"analyzer_prompt_version": analyzer_prompt_version}
-                if analyzer_prompt_version
-                else {}
-            ),
-            **(
-                {"since": period_since(period, datetime.now(timezone.utc))}
-                if period is not None
-                else {}
-            ),
+            **filters,
             status=status,
             guard_type=guard_type,
             limit=limit,
