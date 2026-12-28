@@ -18,7 +18,7 @@ def test_census_excludes_insufficient_information():
     assert result["judge"]["accuracy"]["value"] == 0.5
     assert result["insufficient_information_labels"] == 1
     assert result["analyzer"]["classes"]["review"]["recall"]["available"] is False
-    assert result["sampling"]["available"] is True
+    assert result["sampling"]["reason"] == "live_sampling"
 
 
 def test_nonresponse_never_masquerades_as_unselected():
@@ -28,7 +28,7 @@ def test_nonresponse_never_masquerades_as_unselected():
     ]
     result = glide_quality(units, CLASSES, frame_complete=True)
     assert result["analyzer"]["accuracy"]["reason"] == "selected_labels_incomplete"
-    assert result["sampling"]["reason"] == "calibration_labels_missing"
+    assert result["sampling"]["reason"] == "live_sampling"
 
 
 def test_unreconciled_frame_is_not_estimated():
@@ -36,7 +36,7 @@ def test_unreconciled_frame_is_not_estimated():
     assert result["analyzer"]["accuracy"]["reason"] == "incomplete_frame"
 
 
-def test_glide_ipw_estimation_and_active_sampler():
+def test_glide_ipw_estimation():
     # Fixed synthetic realized Bernoulli design: exactly half of routine
     # cases sampled, census of disagreements. Both cell types have labels.
     units = [
@@ -59,6 +59,4 @@ def test_glide_ipw_estimation_and_active_sampler():
     assert accuracy["value"] == pytest.approx(0.74)
     assert accuracy["ci_low"] <= accuracy["value"] <= accuracy["ci_high"]
     assert "MeanEstimator" in accuracy["estimator"]
-    assert result["sampling"]["method"] == "GLIDE ActiveSampler (shadow)"
-    assert result["sampling"]["planning_budget"] <= len(units)
-    assert len(result["sampling"]["cells"]) == 2
+    assert result["sampling"]["reason"] == "live_sampling"

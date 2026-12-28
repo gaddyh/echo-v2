@@ -16,12 +16,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from sqlalchemy import create_engine, text
-
 from echo_v2.services.guard_judges_service import (
     GuardJudgeRuntimeConfig,
     GuardJudgesService,
 )
+from sqlalchemy import create_engine, text
+
 from echo_v2.services.guard_review_sampling import (
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingPolicy,
@@ -1332,13 +1332,14 @@ async def test_queue_excludes_superseded_evaluations(session_factory, clean_db):
 
 async def test_cognitive_situations_share_frame_not_labels(session_factory, clean_db):
     """Two situations in one assessment are two independently reviewed units."""
-    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
     from echo_v2.services.guard_regression_candidates import (
         GuardRegressionCandidatesService,
     )
     from tests.persistence.test_postgres_cognitive_candidates import (
         _insert_cognitive_evaluation,
     )
+
+    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
 
     child, connection = await _seed_user_and_connection(session_factory)
     reviewer = await _seed_reviewer(session_factory)
@@ -1431,3 +1432,86 @@ async def test_cognitive_situations_share_frame_not_labels(session_factory, clea
         session_factory=session_factory,
     ).list_candidates(guard_type="cognitive")
     assert candidates["summary"]["by_source"]["representative"] == 2
+
+
+async def test_glide_active_sweep_preserves_probability_and_blind_flow(
+    session_factory, clean_db, monkeypatch
+):
+    from tests.persistence.test_postgres_cognitive_candidates import (
+        _insert_cognitive_evaluation,
+    )
+
+    from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, ActiveDraw
+    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
+
+    child, connection = await _seed_user_and_connection(session_factory)
+    reviewer = await _seed_reviewer(session_factory)
+    assessment = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    legacy_eval = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child,
+        connection_id=connection,
+        assessment_id=assessment,
+        analyzer_decision=False,
+        judge_result=_judge_result("correct"),
+        created_at=now,
+    )
+    async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM guard_judge_evaluations WHERE id = CAST(:id AS uuid)"),
+            {"id": legacy_eval},
+        )
+        await session.commit()
+    evaluation = await _insert_cognitive_evaluation(
+        session_factory,
+        child_id=child,
+        assessment_id=assessment,
+        situation_key="S1",
+        analyzer_output={"analyzer_situation_decision": "alert"},
+        judge_result={"final_judgment": "review"},
+    )
+    sampling = GuardReviewSamplingService(
+        session_factory=session_factory,
+        policy=GuardReviewSamplingPolicy(ff_rate=0.05),
+        security_retention_days=30,
+        exposure_retention_days=30,
+        glide_active_enabled=True,
+    )
+    probability = 0.12345678901234567
+    # Exercise the database adapter independently of the synthetic GLIDE
+    # sampler tests: the returned probability must survive round-trip.
+    monkeypatch.setattr(
+        "echo_v2.services.guard_review_sampling.active_draw",
+        lambda pairs, calibration, random_seed: (
+            [ActiveDraw(probability, True)] * len(pairs)
+        ),
+    )
+    assert await sampling.sweep() == 1
+    assert await sampling.sweep() == 0
+    rows = await sampling.population_projection(
+        guard_type="cognitive", since=now - timedelta(days=1)
+    )
+    assert len(rows) == 1
+    assert rows[0]["evaluation_id"] == evaluation
+    assert float(rows[0]["inclusion_probability"]) == probability
+    assert rows[0]["sampling_policy_version"].startswith(GLIDE_ACTIVE_POLICY)
+    queue = await sampling.queue(
+        guard_type="cognitive", status="selected", since=now - timedelta(days=1)
+    )
+    assert queue["items"][0]["sample_id"] == rows[0]["sample_id"]
+    assert "analyzer_decision" not in queue["items"][0]
+    await sampling.sample_detail(
+        sample_id=rows[0]["sample_id"], reviewer_user_id=reviewer
+    )
+    await sampling.record_label(
+        sample_id=rows[0]["sample_id"], reviewer_user_id=reviewer, label="alert"
+    )
+    quality = await GuardQualityEstimationService(
+        session_factory=session_factory, sampling=sampling
+    ).glide_estimates(
+        period="all", guard_type="cognitive", analyzer_prompt_version=None
+    )
+    assert quality["blind_labels"] == 1
+    assert quality["analyzer"]["accuracy"]["value"] == 1
+    assert quality["sampling"]["active_population"] == 1

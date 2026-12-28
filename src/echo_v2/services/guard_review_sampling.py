@@ -36,28 +36,32 @@ import asyncio
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, select, text, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
 from echo_v2.evals.feedback_candidates import (
     validate_representative_auxiliary_labels,
-)
-from echo_v2.persistence.orm import (
-    GuardJudgeEvaluationRow,
-    GuardJudgeReviewEventRow,
-    GuardReviewSampleRow,
 )
 from echo_v2.services.guard_judges_service import (
     _ALL_JUDGED_EVALUATIONS_CTE,
     _BINARY_ANALYZER_VERSION,
     cognitive_evaluations_cte,
 )
+from sqlalchemy import CursorResult, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from echo_v2.persistence.orm import (
+    GuardJudgeEvaluationRow,
+    GuardJudgeReviewEventRow,
+    GuardReviewSampleRow,
+)
+from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, active_draw
+from echo_v2.services.guard_glide_quality import QualityUnit
 
 __all__ = [
     "GuardReviewFrameDecision",
@@ -235,6 +239,7 @@ class GuardReviewSamplingService:
         exposure_retention_days: int,
         newsletter_retention_days: int | None = None,
         cognitive_enabled: bool = False,
+        glide_active_enabled: bool = False,
         cognitive_retention_days: int | None = None,
         sweep_interval_seconds: float = 3600.0,
         batch_size: int = _SWEEP_BATCH_SIZE,
@@ -252,7 +257,8 @@ class GuardReviewSamplingService:
                 else exposure_retention_days
             ),
         }
-        self._cognitive_enabled = cognitive_enabled
+        self._cognitive_enabled = cognitive_enabled or glide_active_enabled
+        self._glide_active_enabled = glide_active_enabled
         self._cognitive_retention_days = (
             cognitive_retention_days or exposure_retention_days
         )
@@ -304,7 +310,7 @@ class GuardReviewSamplingService:
             )
             if not rows:
                 break
-            decisions = [self._frame_decision(row) for row in rows]
+            decisions = await self._frame_decisions(rows, before=now)
             await self._record_frame(decisions)
             recorded += len(decisions)
             processed.update(UUID(row["evaluation_id"]) for row in rows)
@@ -314,6 +320,141 @@ class GuardReviewSamplingService:
         if expired:
             _logger.info("Guard review samples expired=%d", expired)
         return recorded
+
+    async def _frame_decisions(
+        self, rows: list[dict[str, Any]], *, before: datetime
+    ) -> list[GuardReviewFrameDecision]:
+        """Apply the GLIDE draw to each uncommitted homogeneous cohort.
+
+        Legacy versions and existing frozen decisions are untouched. All
+        outcomes for a batch are persisted together by the existing upsert.
+        """
+        decisions = [self._frame_decision(row) for row in rows]
+        if not self._glide_active_enabled:
+            return decisions
+        from echo_v2.services.guard_newsletter_v2 import NEWSLETTER_V2_PROMPT_VERSION
+
+        groups: dict[tuple[str, ...], list[int]] = {}
+        for index, decision in enumerate(decisions):
+            if decision.exclusion_reason is not None or not (
+                decision.guard_type == "cognitive"
+                or (
+                    decision.guard_type == "newsletter"
+                    and decision.analyzer_prompt_version == NEWSLETTER_V2_PROMPT_VERSION
+                )
+            ):
+                continue
+            if decision.evaluation_created_at < GUARD_BOUNDED_WINDOW_CUTOVER:
+                continue
+            key = (
+                decision.guard_type,
+                decision.analyzer_model,
+                decision.analyzer_version,
+                decision.analyzer_prompt_version,
+                decision.judge_model or "",
+                decision.judge_prompt_version,
+            )
+            groups.setdefault(key, []).append(index)
+
+        for key, indexes in groups.items():
+            # Randomize independently of labels, agreement, and IDs.
+            # The seed is persisted with the frozen batch decisions.
+            # Retrying an uncommitted batch draws afresh; a committed batch
+            # cannot be rewritten by the existing frame upsert.
+            indexes.sort(key=lambda i: decisions[i].evaluation_id)
+            seed = secrets.randbits(64)
+            calibration = await self._glide_calibration(key, before=before)
+            pairs = [
+                (str(decisions[i].analyzer_decision), str(decisions[i].judge_decision))
+                for i in indexes
+            ]
+            draws = await asyncio.to_thread(
+                active_draw, pairs, calibration, random_seed=seed
+            )
+            for i, draw in zip(indexes, draws, strict=True):
+                decisions[i] = replace(
+                    decisions[i],
+                    selected=draw.selected,
+                    inclusion_probability=draw.probability,
+                    sampling_policy_version=f"{GLIDE_ACTIVE_POLICY}:seed={seed}",
+                )
+        return decisions
+
+    async def _glide_calibration(
+        self, key: tuple[str, ...], *, before: datetime
+    ) -> list[QualityUnit]:
+        """Use the first genuinely blind label from earlier reviews only."""
+        (
+            guard,
+            analyzer_model,
+            analyzer_version,
+            analyzer_prompt,
+            judge_model,
+            judge_prompt,
+        ) = key
+        async with self._session_factory() as session:
+            result = await session.execute(
+                text(
+                    """
+                    SELECT s.analyzer_decision, s.judge_decision,
+                           s.inclusion_probability, first_label.human_verdict
+                    FROM guard_review_samples s
+                    JOIN LATERAL (
+                        SELECT e.human_verdict, e.created_at
+                        FROM guard_judge_review_events e
+                        WHERE e.sample_id = s.id
+                          AND e.event_type = 'representative_review'
+                        ORDER BY e.created_at, e.id LIMIT 1
+                    ) first_label ON TRUE
+                    WHERE s.status = 'reviewed'
+                      AND s.guard_type = :guard_type
+                      AND s.analyzer_model = :analyzer_model
+                      AND s.analyzer_version = :analyzer_version
+                      AND s.analyzer_prompt_version = :analyzer_prompt
+                      AND coalesce(s.judge_model, '') = :judge_model
+                      AND s.judge_prompt_version = :judge_prompt
+                      AND s.evaluation_created_at >= :since
+                      AND first_label.created_at < :before
+                      AND NOT EXISTS (
+                          SELECT 1 FROM guard_judge_review_events e
+                          JOIN guard_judge_evaluations j ON j.id = e.evaluation_id
+                          WHERE j.assessment_id = s.assessment_id AND e.sample_id IS NULL
+                            AND e.event_type IN ('snapshot_viewed', 'human_review')
+                            AND e.created_at < first_label.created_at
+                      )
+                    """
+                ),
+                {
+                    "guard_type": guard,
+                    "analyzer_model": analyzer_model,
+                    "analyzer_version": analyzer_version,
+                    "analyzer_prompt": analyzer_prompt,
+                    "judge_model": judge_model,
+                    "judge_prompt": judge_prompt,
+                    "before": before,
+                    "since": max(
+                        GUARD_BOUNDED_WINDOW_CUTOVER,
+                        before
+                        - timedelta(
+                            days=(
+                                self._cognitive_retention_days
+                                if guard == "cognitive"
+                                else self._retention_days[guard]
+                            )
+                        ),
+                    ),
+                },
+            )
+            return [
+                QualityUnit(
+                    analyzer=row["analyzer_decision"],
+                    judge=row["judge_decision"],
+                    probability=float(row["inclusion_probability"]),
+                    selected=True,
+                    label=row["human_verdict"],
+                )
+                for row in result.mappings().all()
+            ]
 
     async def _candidate_rows(
         self,
@@ -484,7 +625,11 @@ class GuardReviewSamplingService:
                 "analyzer_version": decision.analyzer_version,
                 "judge_model": decision.judge_model,
                 "judge_prompt_version": decision.judge_prompt_version,
-                "inclusion_probability": decision.inclusion_probability,
+                "inclusion_probability": (
+                    Decimal(str(decision.inclusion_probability))
+                    if decision.inclusion_probability is not None
+                    else None
+                ),
                 "sampling_policy_version": decision.sampling_policy_version,
                 "status": (
                     "excluded"
@@ -677,6 +822,7 @@ class GuardReviewSamplingService:
         guard_type: str | None = None,
         analyzer_prompt_version: str | None = None,
         judge_prompt_version: str | None = None,
+        since: datetime | None = None,
         limit: int = 50,
         before_created_at: datetime | None = None,
         before_id: str | None = None,
@@ -708,6 +854,7 @@ class GuardReviewSamplingService:
             "(CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)",
             "(CAST(:judge_prompt_version AS text) IS NULL OR judge_prompt_version = :judge_prompt_version)",
             "evaluation_created_at >= :architecture_cutover",
+            "(CAST(:since AS timestamptz) IS NULL OR evaluation_created_at >= :since)",
             (
                 "id IN ("
                 "  SELECT id FROM ("
@@ -744,6 +891,7 @@ class GuardReviewSamplingService:
                     "analyzer_prompt_version": analyzer_prompt_version,
                     "judge_prompt_version": judge_prompt_version,
                     "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
+                    "since": since,
                     "before_created_at": before_created_at,
                     "before_id": before_id,
                     "limit": limit + 1,
@@ -786,8 +934,9 @@ class GuardReviewSamplingService:
                 guard_type=guard_type,
                 analyzer_prompt_version=analyzer_prompt_version,
                 judge_prompt_version=judge_prompt_version,
+                since=since,
             )
-            if guard_type or analyzer_prompt_version or judge_prompt_version
+            if guard_type or analyzer_prompt_version or judge_prompt_version or since
             else await self.stats()
         )
         return {
@@ -802,6 +951,7 @@ class GuardReviewSamplingService:
         guard_type: str | None = None,
         analyzer_prompt_version: str | None = None,
         judge_prompt_version: str | None = None,
+        since: datetime | None = None,
     ) -> dict[str, Any]:
         """Frame counters over the eligible population.
 
@@ -827,6 +977,7 @@ class GuardReviewSamplingService:
                             FROM guard_review_samples s
                             WHERE s.evaluation_created_at
                                   >= :architecture_cutover
+                              AND (CAST(:since AS timestamptz) IS NULL OR s.evaluation_created_at >= :since)
                          ) ranked WHERE ranked.rn = 1
                           AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
                           AND (CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)
@@ -836,6 +987,7 @@ class GuardReviewSamplingService:
                            coalesce(human_label, '') AS label, count(*) AS count
                     FROM guard_review_samples
                     WHERE evaluation_created_at < :architecture_cutover
+                      AND (CAST(:since AS timestamptz) IS NULL OR evaluation_created_at >= :since)
                       AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
                       AND (CAST(:analyzer_prompt_version AS text) IS NULL OR analyzer_prompt_version = :analyzer_prompt_version)
                           AND (CAST(:judge_prompt_version AS text) IS NULL OR judge_prompt_version = :judge_prompt_version)
@@ -850,6 +1002,7 @@ class GuardReviewSamplingService:
                 {
                     "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                     "guard_type": guard_type,
+                    "since": since,
                     "analyzer_prompt_version": analyzer_prompt_version,
                     "judge_prompt_version": judge_prompt_version,
                 },

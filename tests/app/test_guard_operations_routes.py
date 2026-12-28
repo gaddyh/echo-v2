@@ -5,16 +5,16 @@ import subprocess
 from datetime import datetime, timezone
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-
-from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
-from echo_v2.app.guard_operations_routes import build_guard_operations_router
 from echo_v2.evals.feedback_candidates import validate_explicit_ground_truth
 from echo_v2.persistence.waiting_list_tokens import InMemoryWaitingListSessionRepository
 from echo_v2.services.guard_simple_telemetry_service import GuardActivityResponse
 from echo_v2.services.ops_health_rules import OpsHealthRules
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
+from echo_v2.app.guard_operations_routes import build_guard_operations_router
 
 
 class FakeOperationsService:
@@ -2050,6 +2050,44 @@ async def test_review_sample_routes_require_admin_and_forward_filters() -> None:
         }
     ]
     assert invalid.status_code == 422
+
+
+async def test_glide_review_queue_matches_period_and_current_newsletter() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        cookies = {"wls": admin_session}
+        page = await client.get("/debug/guard/quality")
+        assert page.status_code == 200
+        assert "Review next sample" in page.text
+        assert "guardReviewRenderDetail" in page.text
+        response = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={
+                "status": "selected",
+                "guard_type": "newsletter",
+                "period": "7d",
+                "analyzer_prompt_version": "current",
+            },
+            cookies=cookies,
+        )
+        assert response.status_code == 200
+        request = sampling.queue_calls[-1]
+        assert str(request["analyzer_prompt_version"]).startswith("newsletter-v2")
+        assert isinstance(request["since"], datetime)
+        invalid = await client.get(
+            "/api/debug/guard/admin/review-samples?period=bogus",
+            cookies=cookies,
+        )
+        assert invalid.status_code == 422
 
 
 async def test_review_sample_detail_and_label_routes() -> None:

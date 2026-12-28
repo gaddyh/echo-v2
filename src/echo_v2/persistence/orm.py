@@ -1544,7 +1544,7 @@ class GuardReviewSampleRow(Base):
     judge_model: Mapped[str | None] = mapped_column(Text, nullable=True)
     judge_prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
     inclusion_probability: Mapped[Decimal | None] = mapped_column(
-        Numeric(6, 5), nullable=True
+        Numeric(50, 40), nullable=True
     )
     sampling_policy_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)

@@ -95,21 +95,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
 from echo_v2.services.guard_judges_service import (
     _BINARY_ANALYZER_VERSION,
     _PAIRED_EVALUATIONS_CTE,
     cognitive_evaluations_cte,
 )
+from echo_v2.services.ops_center_service import period_since
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from echo_v2.services.guard_review_sampling import (
     COGNITIVE_DECISIONS,
     COGNITIVE_LABELS,
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingService,
 )
-from echo_v2.services.ops_center_service import period_since
 
 __all__ = [
     "GUARD_QUALITY_DEFAULT_PERIOD",
@@ -1030,12 +1030,34 @@ class GuardQualityEstimationService:
             )
             for u in matched
         ]
+        from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY
+
         result = await asyncio.to_thread(
             glide_quality,
             units,
             classes,
             frame_complete=(len(matched) == len(eligible) and len(versions) <= 1),
         )
+        if eligible:
+            active = [
+                u
+                for u in matched
+                if str(u.get("sampling_policy_version") or "").startswith(
+                    GLIDE_ACTIVE_POLICY + ":"
+                )
+            ]
+            result["sampling"] = {
+                "available": True,
+                "method": "GLIDE CostOptimalSampler (active)",
+                "active_population": len(active),
+                "historical_population": len(matched) - len(active),
+                "expected_reviews": sum(
+                    float(u["inclusion_probability"]) for u in active
+                ),
+                "selected_reviews": sum(
+                    u["status"] in ("selected", "reviewed", "expired") for u in active
+                ),
+            }
         result.update(
             {
                 "guard_type": guard_type,

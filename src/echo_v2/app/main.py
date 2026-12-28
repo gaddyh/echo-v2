@@ -1261,6 +1261,9 @@ def create_app() -> FastAPI:
     guard_review_sampling_ff_rate = _guard_judge_rate(
         "GUARD_REVIEW_SAMPLING_FF_RATE", 0.05
     )
+    glide_active_enabled = os.environ.get(
+        "GUARD_GLIDE_ACTIVE_ENABLED", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
     cognitive_review_sampling_enabled = os.environ.get(
         "GUARD_REVIEW_SAMPLING_COGNITIVE_ENABLED", "false"
     ).strip().lower() in ("1", "true", "yes", "on")
@@ -2464,6 +2467,7 @@ def create_app() -> FastAPI:
             cognitive_no_alert_rate=cognitive_review_sampling_rate,
         ),
         cognitive_enabled=cognitive_review_sampling_enabled,
+        glide_active_enabled=glide_active_enabled,
         cognitive_retention_days=judge_retention_days,
         security_retention_days=judge_retention_days,
         exposure_retention_days=judge_retention_days,
