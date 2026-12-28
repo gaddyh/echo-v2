@@ -43,18 +43,13 @@ from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID
 
-from echo_v2.evals.feedback_candidates import (
-    validate_representative_auxiliary_labels,
-)
-from echo_v2.services.guard_judges_service import (
-    _ALL_JUDGED_EVALUATIONS_CTE,
-    _BINARY_ANALYZER_VERSION,
-    cognitive_evaluations_cte,
-)
 from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.evals.feedback_candidates import (
+    validate_representative_auxiliary_labels,
+)
 from echo_v2.persistence.orm import (
     GuardJudgeEvaluationRow,
     GuardJudgeReviewEventRow,
@@ -62,6 +57,11 @@ from echo_v2.persistence.orm import (
 )
 from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, active_draw
 from echo_v2.services.guard_glide_quality import QualityUnit
+from echo_v2.services.guard_judges_service import (
+    _ALL_JUDGED_EVALUATIONS_CTE,
+    _BINARY_ANALYZER_VERSION,
+    cognitive_evaluations_cte,
+)
 
 __all__ = [
     "GuardReviewFrameDecision",

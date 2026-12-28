@@ -7,7 +7,15 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID
 
+from fastapi import APIRouter, Cookie, HTTPException, Path, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, model_validator
+
+from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
+from echo_v2.app.guard_glide_quality_page import GUARD_GLIDE_QUALITY_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
+from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
 from echo_v2.services.guard_cognitive_taxonomy import COGNITIVE_JUDGE_STAGE_KEYS
 from echo_v2.services.guard_incident_review_service import GuardIncidentReviewService
 from echo_v2.services.guard_judges_service import (
@@ -27,9 +35,14 @@ from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
+from echo_v2.services.guard_quality_estimation import (
+    GUARD_QUALITY_DEFAULT_PERIOD,
+    GuardQualityEstimationService,
+)
 from echo_v2.services.guard_regression_candidates import (
     GuardRegressionCandidatesService,
 )
+from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
 from echo_v2.services.guard_simple_telemetry_service import GuardSimpleTelemetryService
 from echo_v2.services.ops_center_service import (
     DEFAULT_PERIOD,
@@ -41,19 +54,6 @@ from echo_v2.services.ops_center_service import (
 from echo_v2.services.ops_error_view import OpsErrorView
 from echo_v2.services.ops_health_rules import OpsHealthRules
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
-from fastapi import APIRouter, Cookie, HTTPException, Path, Query
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, model_validator
-
-from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
-from echo_v2.app.guard_glide_quality_page import GUARD_GLIDE_QUALITY_PAGE
-from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
-from echo_v2.services.guard_quality_estimation import (
-    GUARD_QUALITY_DEFAULT_PERIOD,
-    GuardQualityEstimationService,
-)
-from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
 
 _SESSION_COOKIE = "wls"
 

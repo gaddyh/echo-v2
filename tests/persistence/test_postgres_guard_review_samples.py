@@ -16,12 +16,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from sqlalchemy import create_engine, text
+
 from echo_v2.services.guard_judges_service import (
     GuardJudgeRuntimeConfig,
     GuardJudgesService,
 )
-from sqlalchemy import create_engine, text
-
 from echo_v2.services.guard_review_sampling import (
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingPolicy,
@@ -1332,14 +1332,13 @@ async def test_queue_excludes_superseded_evaluations(session_factory, clean_db):
 
 async def test_cognitive_situations_share_frame_not_labels(session_factory, clean_db):
     """Two situations in one assessment are two independently reviewed units."""
+    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
     from echo_v2.services.guard_regression_candidates import (
         GuardRegressionCandidatesService,
     )
     from tests.persistence.test_postgres_cognitive_candidates import (
         _insert_cognitive_evaluation,
     )
-
-    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
 
     child, connection = await _seed_user_and_connection(session_factory)
     reviewer = await _seed_reviewer(session_factory)
@@ -1437,12 +1436,11 @@ async def test_cognitive_situations_share_frame_not_labels(session_factory, clea
 async def test_glide_active_sweep_preserves_probability_and_blind_flow(
     session_factory, clean_db, monkeypatch
 ):
+    from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, ActiveDraw
+    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
     from tests.persistence.test_postgres_cognitive_candidates import (
         _insert_cognitive_evaluation,
     )
-
-    from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, ActiveDraw
-    from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
 
     child, connection = await _seed_user_and_connection(session_factory)
     reviewer = await _seed_reviewer(session_factory)

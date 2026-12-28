@@ -244,9 +244,8 @@ async def test_glide_decisions_replace_only_current_eligible_cohort(
 ) -> None:
     from unittest.mock import AsyncMock
 
-    from echo_v2.services.guard_newsletter_v2 import NEWSLETTER_V2_PROMPT_VERSION
-
     from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, ActiveDraw
+    from echo_v2.services.guard_newsletter_v2 import NEWSLETTER_V2_PROMPT_VERSION
 
     service = GuardReviewSamplingService(
         session_factory=_SessionFactory(_Session()),  # type: ignore[arg-type]

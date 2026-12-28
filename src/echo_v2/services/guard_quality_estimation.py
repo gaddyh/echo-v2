@@ -95,21 +95,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from echo_v2.services.guard_judges_service import (
     _BINARY_ANALYZER_VERSION,
     _PAIRED_EVALUATIONS_CTE,
     cognitive_evaluations_cte,
 )
-from echo_v2.services.ops_center_service import period_since
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
 from echo_v2.services.guard_review_sampling import (
     COGNITIVE_DECISIONS,
     COGNITIVE_LABELS,
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingService,
 )
+from echo_v2.services.ops_center_service import period_since
 
 __all__ = [
     "GUARD_QUALITY_DEFAULT_PERIOD",
