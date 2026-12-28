@@ -949,56 +949,11 @@ class GuardQualityEstimationService:
         classes = (
             COGNITIVE_DECISIONS if guard_type == "cognitive" else ("true", "false")
         )
-        params = {
-            "cognitive_since": since,
-            "security_since": since,
-            "exposure_since": since,
-            "newsletter_since": since,
-            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
-            "guard_type": guard_type,
-            "analyzer_prompt_version": analyzer_prompt_version,
-        }
-        if guard_type == "cognitive":
-            cte = cognitive_evaluations_cte()
-            analyzer_column = "analyzer_decision"
-        else:
-            cte = _PAIRED_EVALUATIONS_CTE
-            analyzer_column = "reconciled_analyzer_decision"
-        async with self._session_factory() as session:
-            rows = (
-                (
-                    await session.execute(
-                        text(
-                            cte
-                            + " SELECT l.id::text AS evaluation_id, "
-                            + analyzer_column
-                            + " AS analyzer_decision, l.judge_decision "
-                            "FROM latest l WHERE l.guard_type = :guard_type "
-                            "AND l.exclusion_reason IS NULL "
-                            "AND (CAST(:analyzer_prompt_version AS text) IS NULL "
-                            "OR l.analyzer_prompt_version = :analyzer_prompt_version)"
-                        ),
-                        params,
-                    )
-                )
-                .mappings()
-                .all()
-            )
-        eligible = {
-            r["evaluation_id"]: (r["analyzer_decision"], r["judge_decision"])
-            for r in rows
-            if r["analyzer_decision"] in classes and r["judge_decision"] in classes
-        }
-        frame = await self._sampling.population_projection(
-            guard_type=guard_type, since=since
+        eligible, matched = await self.glide_population(
+            guard_type=guard_type,
+            since=since,
+            analyzer_prompt_version=analyzer_prompt_version,
         )
-        matched = [
-            u
-            for u in frame
-            if u["evaluation_id"] in eligible
-            and (u["analyzer_decision"], u["judge_decision"])
-            == eligible[u["evaluation_id"]]
-        ]
         reviewed = [u["sample_id"] for u in matched if u["status"] == "reviewed"]
         labels = await self._initial_labels(reviewed)
         exposed = await self._exposed_sample_ids(reviewed)
@@ -1078,6 +1033,83 @@ class GuardQualityEstimationService:
             }
         )
         return result
+
+    async def glide_population(
+        self,
+        *,
+        guard_type: str,
+        since: datetime,
+        analyzer_prompt_version: str | None,
+        until: datetime | None = None,
+    ) -> tuple[dict[str, tuple[str, str]], list[dict[str, Any]]]:
+        """Reconcile the exact latest eligible judgment frame before a cutoff."""
+        classes = (
+            COGNITIVE_DECISIONS if guard_type == "cognitive" else ("true", "false")
+        )
+        params = {
+            "cognitive_since": since,
+            "security_since": since,
+            "exposure_since": since,
+            "newsletter_since": since,
+            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
+            "guard_type": guard_type,
+            "analyzer_prompt_version": analyzer_prompt_version,
+        }
+        if guard_type == "cognitive":
+            cte = cognitive_evaluations_cte()
+            analyzer_column = "analyzer_decision"
+        else:
+            cte = _PAIRED_EVALUATIONS_CTE
+            analyzer_column = "reconciled_analyzer_decision"
+        if until is not None:
+            # Filter before DISTINCT ON, not after choosing the latest evaluation.
+            marker = (
+                "AND j.created_at >= :cognitive_since"
+                if guard_type == "cognitive"
+                else "ELSE :exposure_since END"
+            )
+            if marker not in cte:
+                raise RuntimeError("GLIDE population cutoff SQL changed")
+            cte = cte.replace(marker, marker + " AND j.created_at < :study_until", 1)
+            params["study_until"] = until
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            cte
+                            + " SELECT l.id::text AS evaluation_id, "
+                            + analyzer_column
+                            + " AS analyzer_decision, l.judge_decision "
+                            "FROM latest l WHERE l.guard_type = :guard_type "
+                            "AND l.exclusion_reason IS NULL "
+                            "AND (CAST(:analyzer_prompt_version AS text) IS NULL "
+                            "OR l.analyzer_prompt_version = :analyzer_prompt_version)"
+                        ),
+                        params,
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        eligible = {
+            r["evaluation_id"]: (r["analyzer_decision"], r["judge_decision"])
+            for r in rows
+            if r["analyzer_decision"] in classes and r["judge_decision"] in classes
+        }
+        frame = await self._sampling.population_projection(
+            guard_type=guard_type,
+            since=since,
+            **({"until": until} if until is not None else {}),
+        )
+        matched = [
+            u
+            for u in frame
+            if u["evaluation_id"] in eligible
+            and (u["analyzer_decision"], u["judge_decision"])
+            == eligible[u["evaluation_id"]]
+        ]
+        return eligible, matched
 
     async def _cognitive_estimate(
         self,
