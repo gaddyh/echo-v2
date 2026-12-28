@@ -264,6 +264,7 @@ class GuardReviewSamplingService:
         )
         self._sweep_interval_seconds = sweep_interval_seconds
         self._batch_size = batch_size
+        self.last_successful_sweep_at: datetime | None = None
 
     @property
     def session_factory(self) -> async_sessionmaker[AsyncSession]:
@@ -319,6 +320,7 @@ class GuardReviewSamplingService:
         expired = await self.expire_missing_evaluations()
         if expired:
             _logger.info("Guard review samples expired=%d", expired)
+        self.last_successful_sweep_at = now
         return recorded
 
     async def _frame_decisions(

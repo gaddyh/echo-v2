@@ -33,7 +33,7 @@ th,td{padding:8px;text-align:left;border-bottom:1px solid #e8ecf2}
     + """
 </style></head><body><main>
 <header><div><a href="/debug/guard/overview">Guard Overview</a><h1>AI Quality · GLIDE</h1></div>
-<label>Period <select id="period"><option value="all">All retained</option><option value="24h">24h</option><option value="7d">7 days</option><option value="30d">30 days</option></select></label>
+
 <button id="reload">Refresh</button></header>
 <p>95% confidence · target margin ±5 percentage points · separate judged populations.</p>
 <section id="cognitive"><h2>Cognitive Analyzer</h2><p>Loading…</p></section>
@@ -62,17 +62,20 @@ const why=x=>(x||'unavailable').replaceAll('_',' ');
 function metric(m){return m?.available?pct(m.value)+' ('+pct(m.ci_low)+' – '+pct(m.ci_high)+')':'— '+why(m?.reason)}
 function render(section,name,d){
   section.replaceChildren(el('h2',name));
-  add(section,'p',d.unit+' · retained eligible population');
+  if(d.state==='awaiting_frozen_frame'){add(section,'p','Waiting for the reconciled evaluation frame.');return}
+  add(section,'p',d.unit+' · frozen study: '+fmt(d.study_start)+' – '+fmt(d.study_end));
+  add(section,'p',d.state==='reviewing'?'Review the fixed study sample.':'Collecting new data until '+fmt(d.next_cutoff));
+  if(d.estimate_end)add(section,'small','Displayed estimates from completed study ending '+fmt(d.estimate_end));
   const cards=add(section,'div',undefined,'cards');
   card(cards,'Population',num(d.eligible_population),'frame missing: '+num(d.frame_missing));
   card(cards,'Blind labels',num(d.blind_labels),'selected: '+num(d.selected));
   card(cards,'Pending / non-blind',num(d.pending_or_nonblind));
   card(cards,'Insufficient information',num(d.insufficient_information_labels));
   const review=add(section,'div',undefined,'review-actions');
-  const next=add(review,'button','Review next sample');next.type='button';next.disabled=!d.pending_or_nonblind;
-  const message=add(review,'small',d.pending_or_nonblind?'Complete the blind reviews in this period to estimate quality.':'No outstanding selected labels in this period.');
+  const next=add(review,'button','Review next sample');next.type='button';next.disabled=!d.next_sample_id;
+  const message=add(review,'small',d.next_sample_id?'Complete the fixed blind sample to estimate quality.':d.invalid_labels?'Some selected cases are no longer blind-reviewable.':'No outstanding blind reviews in this study.');
   next.onclick=()=>reviewNext(d.guard_type,next,message);
-  if(d.mixed_versions)add(section,'p','Mixed model/prompt versions: narrow the period to a homogeneous cohort.','notice');
+  if(d.mixed_versions)add(section,'p','Other model/prompt versions excluded from this study: '+num(d.excluded_versions)+' cases.','notice');
   const metrics=add(section,'div',undefined,'cards');
   for(const key of ['analyzer','judge']){
     const a=d[key]?.accuracy;
@@ -90,11 +93,19 @@ function render(section,name,d){
   const p=d.sampling;
   if(p?.available){
     const plan=add(section,'div',undefined,'cards');
-    card(plan,'GLIDE active population',num(p.active_population));
+    card(plan,'Frozen study population',num(p.active_population));
     card(plan,'Expected GLIDE labels',num(p.expected_reviews));
     card(plan,'GLIDE selected',num(p.selected_reviews));
-    card(plan,'Historical frozen frame',num(p.historical_population));
-    add(section,'p','GLIDE selects new cases using agreement-calibrated uncertainty. The expected label count is calculated from the planning target, not a fixed quota. All actual draws and probabilities are frozen.');
+
+    add(section,'p',d.method==='uniform_pilot'?'GLIDE uniform calibration pilot: up to 100 cases. The original census draw is superseded for this study only.':'GLIDE active sampling: probabilities and actual draws are frozen.');
+    if(d.monitor){
+      const m=d.monitor;
+      add(section,'h3','Sequential drift monitoring');
+      if(!m.available)add(section,'p','Awaiting sufficient completed studies or variance.');
+      for(const [key,signal] of Object.entries(m.components||{})){
+        add(section,'p',key+': '+(signal.available?(signal.drift?'Significant quality drop ≥2 points':'No significant drop detected'):why(signal.reason)),signal.drift?'notice':undefined);
+      }
+    }
     add(section,'small','The achieved interval is calculated after the entire selected sample is blind-labeled. New data requires new prospective draws; no early stopping on ordinary fixed-sample intervals.');
   }else add(section,'p','Sampling unavailable: '+why(p?.reason),'notice');
   add(section,'small','First blind labels only; estimates exclude indeterminate truth from accuracy denominators. Agreement is a proxy, not ground truth. This measures judged decisions, not missed discovery.');
@@ -107,12 +118,12 @@ document.addEventListener('click',async e=>{
   const label=e.target.closest('[data-review-label]');
   if(label){
     if(reviewSubmitting)return;
-    reviewSubmitting=true;$('period').disabled=true;
+    reviewSubmitting=true;
     const controls=[...$('review-body').querySelectorAll('button')];
     controls.forEach(b=>b.disabled=true);
     try{await guardReviewSubmitLabel(label.dataset.reviewSampleId,label.dataset.reviewLabel)}
     catch(e){const status=$('review-label-status');if(status)status.textContent='Label submission failed: '+e.message}
-    finally{reviewSubmitting=false;$('period').disabled=false;controls.forEach(b=>b.disabled=false)}
+    finally{reviewSubmitting=false;controls.forEach(b=>b.disabled=false)}
     return;
   }
   if(!reviewSubmitting)handleGuardReviewClick(e);
@@ -122,16 +133,15 @@ async function reviewNext(guard,button,message){
   if(reviewSubmitting){message.textContent='Wait for the current label to save.';return}
   button.disabled=true;
   const token=++reviewGeneration;
-  const query=new URLSearchParams({guard_type:guard,status:'selected',limit:'1',period:$('period').value});
-  if(guard==='newsletter')query.set('analyzer_prompt_version','current');
+  const query=new URLSearchParams({guard_type:guard});
   try{
-    const response=await fetch('/api/debug/guard/admin/review-samples?'+query);
+    const response=await fetch('/api/debug/guard/admin/glide-studies?'+query);
     if(!response.ok)throw Error('HTTP '+response.status);
     const data=await response.json();
     if(token!==reviewGeneration)return;
-    const sample=data.items?.[0];
-    if(!sample){message.textContent='No pending blind review in this period.';return}
-    const detail=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sample.sample_id));
+    const sample=data.next_sample_id;
+    if(!sample){message.textContent='No pending blind review in this study.';return}
+    const detail=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sample));
     if(!detail.ok)throw Error('HTTP '+detail.status);
     const d=await detail.json();
     if(token!==reviewGeneration)return;
@@ -152,12 +162,12 @@ async function load(){
  const g=++generation;
  for(const [key,name] of [['cognitive','Cognitive Analyzer'],['newsletter','Newsletter V2']]){
   const root=$(key);root.replaceChildren(el('h2',name),el('p','Loading…'));
-  fetch('/api/debug/guard/admin/glide-quality?guard_type='+key+'&period='+encodeURIComponent($('period').value))
+  fetch('/api/debug/guard/admin/glide-studies?guard_type='+key)
   .then(async r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json()})
   .then(d=>{if(g===generation)render(root,name,d)})
   .catch(e=>{if(g===generation)root.replaceChildren(el('h2',name),el('p','Unavailable: '+e.message))});
  }
 }
-$('period').addEventListener('change',()=>{if(!reviewSubmitting){closeReview();load()}});$('reload').addEventListener('click',load);load();
+$('reload').addEventListener('click',load);load();setInterval(()=>{if(!reviewSubmitting)load()},30000);
 </script></body></html>"""
 )

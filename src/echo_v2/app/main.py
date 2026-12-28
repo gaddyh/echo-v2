@@ -2497,6 +2497,13 @@ def create_app() -> FastAPI:
         session_factory=repos.session_factory,
         sampling=guard_review_sampling_service,
     )
+    from echo_v2.services.guard_glide_studies import GuardGlideStudyService
+
+    guard_glide_studies = GuardGlideStudyService(
+        session_factory=repos.session_factory,
+        quality=guard_quality_estimation_service,
+        sampling=guard_review_sampling_service,
+    )
     from echo_v2.services.guard_incident_review_service import (
         GuardIncidentReviewService,
     )
@@ -2532,6 +2539,7 @@ def create_app() -> FastAPI:
         guard_overview_service=guard_overview_service,
         guard_regression_candidates=guard_regression_candidates_service,
         guard_quality_estimation=guard_quality_estimation_service,
+        guard_glide_studies=guard_glide_studies if glide_active_enabled else None,
         incident_review_service=incident_review_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
@@ -2624,6 +2632,7 @@ def create_app() -> FastAPI:
     guard_simple_worker_task: asyncio.Task[None] | None = None
     guard_judge_retention_task: asyncio.Task[None] | None = None
     guard_review_sampling_task: asyncio.Task[None] | None = None
+    guard_glide_study_task: asyncio.Task[None] | None = None
     guard_feedback_retention_task: asyncio.Task[None] | None = None
     guard_feedback_review_worker_task: asyncio.Task[None] | None = None
     guard_feedback_review_retention_task: asyncio.Task[None] | None = None
@@ -2685,6 +2694,7 @@ def create_app() -> FastAPI:
             guard_simple_worker_task, \
             guard_judge_retention_task, \
             guard_review_sampling_task, \
+            guard_glide_study_task, \
             guard_feedback_retention_task, \
             guard_feedback_review_worker_task, \
             guard_feedback_review_retention_task, \
@@ -2762,6 +2772,10 @@ def create_app() -> FastAPI:
             guard_review_sampling_task = asyncio.create_task(
                 guard_review_sampling_service.run_loop()
             )
+            if glide_active_enabled:
+                guard_glide_study_task = asyncio.create_task(
+                    guard_glide_studies.run_loop()
+                )
             _logger.info(
                 "Guard review sampling loop started (ff_rate=%s)",
                 guard_review_sampling_ff_rate,
@@ -2920,6 +2934,12 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Guard judge retention loop stopped")
+        if guard_glide_study_task is not None:
+            guard_glide_study_task.cancel()
+            try:
+                await guard_glide_study_task
+            except asyncio.CancelledError:
+                pass
         if guard_review_sampling_task is not None:
             guard_review_sampling_task.cancel()
             try:

@@ -89,6 +89,14 @@ class OpsHealthRules:
         self._agent_delivery(sections, issues)
         self._analysis(sections, issues)
         self._notifications(sections, issues)
+        for signal in snapshot.get("glide_drift", []):
+            issues.add(
+                _WARNING,
+                "glide_quality_drift",
+                "ai_quality",
+                f"GLIDE {signal['guard_type']} {signal['component']}: "
+                "statistically significant quality drop of at least 2 percentage points.",
+            )
         unavailable = sorted(
             name
             for name, data in sections.items()

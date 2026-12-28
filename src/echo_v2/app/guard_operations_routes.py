@@ -17,6 +17,7 @@ from echo_v2.app.guard_glide_quality_page import GUARD_GLIDE_QUALITY_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
 from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
 from echo_v2.services.guard_cognitive_taxonomy import COGNITIVE_JUDGE_STAGE_KEYS
+from echo_v2.services.guard_glide_studies import GuardGlideStudyService
 from echo_v2.services.guard_incident_review_service import GuardIncidentReviewService
 from echo_v2.services.guard_judges_service import (
     GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS,
@@ -212,6 +213,7 @@ def build_guard_operations_router(
     guard_overview_service: GuardOverviewService | None = None,
     guard_regression_candidates: GuardRegressionCandidatesService | None = None,
     guard_quality_estimation: GuardQualityEstimationService | None = None,
+    guard_glide_studies: GuardGlideStudyService | None = None,
     incident_review_service: GuardIncidentReviewService | None = None,
 ) -> APIRouter:
     router = APIRouter()
@@ -281,6 +283,17 @@ def build_guard_operations_router(
             )
         except ModuleNotFoundError as exc:
             raise HTTPException(status_code=503, detail="GLIDE unavailable") from exc
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/glide-studies")
+    async def admin_glide_studies(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        guard_type: Literal["cognitive", "newsletter"] = Query(),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_glide_studies is None:
+            raise HTTPException(status_code=503, detail="GLIDE studies unavailable")
+        result = await guard_glide_studies.status(guard_type)
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/overview")
@@ -616,6 +629,8 @@ def build_guard_operations_router(
             worker_id=worker_id,
             user_id=user_id,
         )
+        if guard_glide_studies is not None:
+            snapshot["glide_drift"] = await guard_glide_studies.attention()
         if ops_health_rules is not None:
             snapshot["health"] = ops_health_rules.evaluate(snapshot)
         return JSONResponse(

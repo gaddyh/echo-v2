@@ -36,6 +36,9 @@ def _estimate_ratio(
     classes: tuple[str, ...],
     category: str | None = None,
     metric: str = "accuracy",
+    *,
+    uniform: bool = False,
+    confidence_level: float = CONFIDENCE_LEVEL,
 ) -> dict[str, Any]:
     """Ratio of two GLIDE-estimated means with Bonferroni marginal intervals.
 
@@ -44,7 +47,12 @@ def _estimate_ratio(
     A fully observed finite population is a census, not a statistical estimate.
     """
     import numpy as np
-    from glide.estimators import ASIMeanEstimator, IPWClassicalMeanEstimator
+    from glide.estimators import (
+        ASIMeanEstimator,
+        ClassicalMeanEstimator,
+        IPWClassicalMeanEstimator,
+        PPIMeanEstimator,
+    )
 
     if not units:
         return _unavailable("empty_population")
@@ -101,22 +109,46 @@ def _estimate_ratio(
         return _unavailable("insufficient_blind_labels")
 
     pi = np.array([u.probability for u in units], dtype=float)
+    marginal = 1 - (1 - confidence_level) / 2
+    if uniform and (
+        not np.allclose(pi, pi[0])
+        or not math.isclose(float(pi[0]), sum(u.selected for u in units) / len(units))
+    ):
+        return _unavailable("invalid_uniform_design")
 
     def estimate_mean(index: int) -> tuple[float, float, float, str]:
         y = np.array([v[index] for v in observed], dtype=float)
         proxy = np.array([v[index] for v in proxies], dtype=float)
-        if np.unique(proxy).size > 1:
+        if uniform:
+            labeled = y[np.isfinite(y)]
+            if (
+                np.unique(proxy).size > 1
+                and len(y) - len(labeled) >= 2
+                and np.unique(labeled).size > 1
+            ):
+                result = PPIMeanEstimator().estimate(
+                    y, proxy, confidence_level=marginal, power_tuning=False
+                )
+            else:
+                result = ClassicalMeanEstimator().estimate(
+                    labeled, confidence_level=marginal
+                )
+        elif np.unique(proxy).size > 1:
             try:
                 result = ASIMeanEstimator().estimate(
-                    y, proxy, pi, confidence_level=0.975, power_tuning=False
+                    y, proxy, pi, confidence_level=marginal, power_tuning=False
                 )
             except (ValueError, ZeroDivisionError, OverflowError):
                 result = IPWClassicalMeanEstimator().estimate(
-                    y, pi, confidence_level=0.975
+                    y, pi, confidence_level=marginal
                 )
         else:
-            result = IPWClassicalMeanEstimator().estimate(y, pi, confidence_level=0.975)
+            result = IPWClassicalMeanEstimator().estimate(
+                y, pi, confidence_level=marginal
+            )
         ci = result.confidence_interval
+        if uniform and ci.upper_bound <= ci.lower_bound:
+            return float(ci.mean), 0.0, 1.0, str(result.estimator_name)
         return (
             float(ci.mean),
             float(ci.lower_bound),
@@ -156,6 +188,8 @@ def glide_quality(
     classes: tuple[str, ...],
     *,
     frame_complete: bool,
+    uniform: bool = False,
+    confidence_level: float = CONFIDENCE_LEVEL,
 ) -> dict[str, Any]:
     if not frame_complete:
         return {
@@ -173,10 +207,24 @@ def glide_quality(
     }
     for component in ("analyzer", "judge"):
         answer[component] = {
-            "accuracy": _estimate_ratio(units, component, classes),
+            "accuracy": _estimate_ratio(
+                units,
+                component,
+                classes,
+                uniform=uniform,
+                confidence_level=confidence_level,
+            ),
             "classes": {
                 category: {
-                    metric: _estimate_ratio(units, component, classes, category, metric)
+                    metric: _estimate_ratio(
+                        units,
+                        component,
+                        classes,
+                        category,
+                        metric,
+                        uniform=uniform,
+                        confidence_level=confidence_level,
+                    )
                     for metric in ("precision", "recall")
                 }
                 for category in classes

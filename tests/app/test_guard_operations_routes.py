@@ -424,6 +424,7 @@ def _client(
     candidates: object | None = None,
     estimation: object | None = None,
     incident_reviews: object | None = None,
+    glide_studies: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -439,6 +440,7 @@ def _client(
             guard_overview_service=overview,  # type: ignore[arg-type]
             guard_regression_candidates=candidates,  # type: ignore[arg-type]
             guard_quality_estimation=estimation,  # type: ignore[arg-type]
+            guard_glide_studies=glide_studies,  # type: ignore[arg-type]
             incident_review_service=incident_reviews,  # type: ignore[arg-type]
         )
     )
@@ -2850,3 +2852,34 @@ async def test_glide_quality_route_separate_cohorts_and_auth() -> None:
         assert bad.status_code == 422
         bad = await client.get(root + "?guard_type=security", cookies=cookies)
         assert bad.status_code == 422
+
+
+async def test_frozen_glide_study_route_requires_admin_and_selects_only_study() -> None:
+    class Studies:
+        async def status(self, guard_type):
+            return {
+                "guard_type": guard_type,
+                "next_sample_id": "pilot-sample",
+                "selected": 100,
+            }
+
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        admin_user_ids={"admin"},
+        glide_studies=Studies(),
+    ) as client:
+        root = "/api/debug/guard/admin/glide-studies"
+        assert (await client.get(root + "?guard_type=cognitive")).status_code == 401
+        cookies = {"wls": session_id}
+        for guard in ("cognitive", "newsletter"):
+            response = await client.get(root + "?guard_type=" + guard, cookies=cookies)
+            assert response.status_code == 200
+            assert response.json()["guard_type"] == guard
+            assert response.json()["next_sample_id"] == "pilot-sample"
+        page = await client.get("/debug/guard/quality")
+        assert root in page.text
+        assert "Uniform calibration pilot".lower() in page.text.lower()

@@ -935,3 +935,36 @@ Selected labels must all be completed before reporting an achieved interval.
 The planning target is not an exact coverage or sample-size guarantee;
 adaptive stopping mid-frame would require a validated anytime-valid
 finite-population design, which GLIDE 0.13.1 does not provide here.
+
+### Frozen GLIDE studies (active mode)
+
+The AI Quality · GLIDE page uses the authenticated `glide-studies` endpoint.
+The initial Cognitive study supersedes the cold-start census selection for
+**this page only** with GLIDE's UniformSampler (100 cases, or a census if
+fewer). Historical review selections, propensities and label events remain
+unchanged. Its independent fixed-size study design uses GLIDE PPI/Classical
+mean estimators, not the Bernoulli ASI estimator. Original Bernoulli
+probabilities are retained for subsequent studies; GLIDE CostOptimalSampler
+can independently draw from the originally certain (p=1) stratum using
+completed earlier studies for calibration.
+
+Subsequent cohorts are contiguous seven-day windows anchored at the first
+successful sweep's cutoff. A new study freezes only after the preceding
+study completes and a sweep has passed the next cutoff. Latest eligible
+judgments are reconciled before freezing, and the newest model/prompt
+version is isolated explicitly; other versions are counted and excluded.
+Completed results remain visible while reviewing a new study. The study
+queue is independent of the legacy representative review queue. Expired or
+non-blind selected labels invalidate the study instead of silently
+substituting cases. Estimates and sequential confidence bounds are
+asymptotic, not exact finite-sample coverage guarantees. The ±5 pp target
+is measured, not guaranteed by the 100-label pilot.
+
+Attention Required uses GLIDE's active PPRM and IPW classical running-mean
+confidence sequences over complete weekly studies (equal-weight weeks),
+against the first completed study of the same model/prompt version.
+A separate 97.5% baseline interval and two 98.75% one-sided sequences split
+the nominal 5% error budget per component. A significant error increase of
+at least two percentage points is required; an unconditional determinate
+error lower bound conservatively bounds conditional error. Unsupported or
+incomplete sequences do not trigger a fabricated drift signal.
