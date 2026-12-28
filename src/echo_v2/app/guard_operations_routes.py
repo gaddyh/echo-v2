@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, model_validator
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
+from echo_v2.app.guard_glide_quality_page import GUARD_GLIDE_QUALITY_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
 from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
 from echo_v2.services.guard_cognitive_taxonomy import COGNITIVE_JUDGE_STAGE_KEYS
@@ -240,6 +241,40 @@ def build_guard_operations_router(
     @router.get("/debug/guard/overview", response_class=HTMLResponse)
     async def overview_page() -> HTMLResponse:
         return HTMLResponse(content=GUARD_OVERVIEW_PAGE, headers=_headers())
+
+    @router.get("/debug/guard/quality", response_class=HTMLResponse)
+    async def glide_quality_page() -> HTMLResponse:
+        return HTMLResponse(content=GUARD_GLIDE_QUALITY_PAGE, headers=_headers())
+
+    @router.get("/api/debug/guard/admin/glide-quality")
+    async def admin_glide_quality(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        guard_type: Literal["cognitive", "newsletter"] = Query(),
+        period: str = Query(default=GUARD_QUALITY_DEFAULT_PERIOD),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_quality_estimation is None:
+            raise HTTPException(
+                status_code=503, detail="quality estimation unavailable"
+            )
+        if period not in GUARD_OVERVIEW_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid period")
+        prompt_version = None
+        if guard_type == "newsletter":
+            from echo_v2.services.guard_newsletter_v2 import (
+                NEWSLETTER_V2_PROMPT_VERSION,
+            )
+
+            prompt_version = NEWSLETTER_V2_PROMPT_VERSION
+        try:
+            result = await guard_quality_estimation.glide_estimates(
+                period=period,
+                guard_type=guard_type,
+                analyzer_prompt_version=prompt_version,
+            )
+        except ModuleNotFoundError as exc:
+            raise HTTPException(status_code=503, detail="GLIDE unavailable") from exc
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/overview")
     async def admin_guard_overview(

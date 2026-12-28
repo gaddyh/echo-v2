@@ -183,6 +183,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <button id="refresh" title="Refresh now">Refresh</button>
 <button id="pause" title="Pause / resume auto-refresh (30s)">Pause auto</button>
 <a class="btn-link" href="/debug/guard/overview" title="Product dashboard — discovery, possible misses, quality, value, economics">Guard Overview</a>
+<a class="btn-link" href="/debug/guard/quality">AI Quality · GLIDE</a>
 <span class="tiny" id="clock"></span>
 </div></header>
 

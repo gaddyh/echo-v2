@@ -162,6 +162,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <button id="refresh" title="Refresh now">Refresh</button>
 <button id="pause" title="Pause / resume auto-refresh (60s)">Pause auto</button>
 <a class="btn-link" href="/debug/guard/admin" title="Infrastructure diagnostics, workers, costs and errors">Operations Center</a>
+<a class="btn-link" href="/debug/guard/quality">AI Quality · GLIDE</a>
 <span class="tiny" id="clock"></span>
 </div></header>
 
@@ -1285,3 +1286,4 @@ setInterval(()=>{if(!state.paused)loadAll()},60000);
 )
 
 __all__ = ["GUARD_OVERVIEW_PAGE"]
+
