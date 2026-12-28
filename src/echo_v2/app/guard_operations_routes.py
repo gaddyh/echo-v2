@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, HTTPException, Path, Query
@@ -49,12 +49,19 @@ from echo_v2.services.ops_center_service import (
     PERIOD_SECONDS,
     SUPPORTED_PERIODS,
     OpsCenterService,
+    period_since,
 )
 from echo_v2.services.ops_error_view import OpsErrorView
 from echo_v2.services.ops_health_rules import OpsHealthRules
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 
 _SESSION_COOKIE = "wls"
+
+
+class _ReviewQueueFilters(TypedDict, total=False):
+    analyzer_prompt_version: str
+    judge_prompt_version: str
+    since: datetime
 
 
 class GuardCognitiveStageCorrectionRequest(BaseModel):
@@ -1009,6 +1016,7 @@ def build_guard_operations_router(
         guard_type: str | None = Query(default=None),
         analyzer_prompt_version: str | None = Query(default=None, max_length=80),
         judge_prompt_version: str | None = Query(default=None, max_length=80),
+        period: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
@@ -1027,6 +1035,8 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid sample status")
         if guard_type not in (None, "security", "exposure", "newsletter", "cognitive"):
             raise HTTPException(status_code=422, detail="invalid guard type")
+        if period is not None and period not in GUARD_OVERVIEW_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid period")
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid sample cursor")
         if guard_type == "newsletter" and analyzer_prompt_version == "current":
@@ -1035,17 +1045,15 @@ def build_guard_operations_router(
             )
 
             analyzer_prompt_version = NEWSLETTER_V2_PROMPT_VERSION
+        filters: _ReviewQueueFilters = {}
+        if judge_prompt_version:
+            filters["judge_prompt_version"] = judge_prompt_version
+        if analyzer_prompt_version:
+            filters["analyzer_prompt_version"] = analyzer_prompt_version
+        if period is not None:
+            filters["since"] = period_since(period, datetime.now(timezone.utc))
         result = await guard_review_sampling.queue(
-            **(
-                {"judge_prompt_version": judge_prompt_version}
-                if judge_prompt_version
-                else {}
-            ),
-            **(
-                {"analyzer_prompt_version": analyzer_prompt_version}
-                if analyzer_prompt_version
-                else {}
-            ),
+            **filters,
             status=status,
             guard_type=guard_type,
             limit=limit,

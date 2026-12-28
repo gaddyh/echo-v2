@@ -2052,6 +2052,44 @@ async def test_review_sample_routes_require_admin_and_forward_filters() -> None:
     assert invalid.status_code == 422
 
 
+async def test_glide_review_queue_matches_period_and_current_newsletter() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        cookies = {"wls": admin_session}
+        page = await client.get("/debug/guard/quality")
+        assert page.status_code == 200
+        assert "Review next sample" in page.text
+        assert "guardReviewRenderDetail" in page.text
+        response = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={
+                "status": "selected",
+                "guard_type": "newsletter",
+                "period": "7d",
+                "analyzer_prompt_version": "current",
+            },
+            cookies=cookies,
+        )
+        assert response.status_code == 200
+        request = sampling.queue_calls[-1]
+        assert str(request["analyzer_prompt_version"]).startswith("newsletter-v2")
+        assert isinstance(request["since"], datetime)
+        invalid = await client.get(
+            "/api/debug/guard/admin/review-samples?period=bogus",
+            cookies=cookies,
+        )
+        assert invalid.status_code == 422
+
+
 async def test_review_sample_detail_and_label_routes() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)

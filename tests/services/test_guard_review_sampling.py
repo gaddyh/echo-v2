@@ -237,3 +237,63 @@ async def test_sweep_is_idempotent_when_no_candidates_remain() -> None:
     service = _service(session)
     assert await service.sweep(now=datetime(2026, 12, 11, tzinfo=timezone.utc)) == 0
     assert session.inserts == []
+
+
+async def test_glide_decisions_replace_only_current_eligible_cohort(
+    monkeypatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from echo_v2.services.guard_glide_active import GLIDE_ACTIVE_POLICY, ActiveDraw
+    from echo_v2.services.guard_newsletter_v2 import NEWSLETTER_V2_PROMPT_VERSION
+
+    service = GuardReviewSamplingService(
+        session_factory=_SessionFactory(_Session()),  # type: ignore[arg-type]
+        policy=GuardReviewSamplingPolicy(ff_rate=0.05),
+        security_retention_days=30,
+        exposure_retention_days=30,
+        glide_active_enabled=True,
+    )
+    service._glide_calibration = AsyncMock(return_value=[])
+    monkeypatch.setattr(
+        "echo_v2.services.guard_review_sampling.active_draw",
+        lambda pairs, calibration, random_seed: [ActiveDraw(0.3, False) for _ in pairs],
+    )
+    cognitive = {
+        **_candidate_row(
+            guard_type="cognitive", analyzer_decision="alert", judge_decision="review"
+        ),
+        "created_at": datetime(2026, 12, 28, tzinfo=timezone.utc),
+        "situation_key": "s1",
+    }
+    newsletter = {
+        **_candidate_row(guard_type="newsletter"),
+        "created_at": datetime(2026, 12, 28, tzinfo=timezone.utc),
+        "analyzer_prompt_version": NEWSLETTER_V2_PROMPT_VERSION,
+    }
+    excluded = {**cognitive, "exclusion_reason": "judgment_pending"}
+    legacy = _candidate_row()
+    decisions = await service._frame_decisions(
+        [cognitive, newsletter, excluded, legacy],
+        before=datetime(2026, 12, 29, tzinfo=timezone.utc),
+    )
+    for decision in decisions[:2]:
+        assert decision.selected is False
+        assert decision.inclusion_probability == 0.3
+        assert (decision.sampling_policy_version or "").startswith(GLIDE_ACTIVE_POLICY)
+    assert decisions[2].selected is None
+    assert decisions[3].inclusion_probability == 1.0
+    assert service._cognitive_enabled
+
+
+async def test_calibration_query_only_uses_prior_unexposed_first_label() -> None:
+    session = _Session()
+    service = _service(session)
+    result = await service._glide_calibration(
+        ("cognitive", "a", "v", "p", "j", "jp"),
+        before=datetime(2026, 12, 29, tzinfo=timezone.utc),
+    )
+    assert result == []
+    assert "first_label.created_at < :before" in session.queries[0]
+    assert "snapshot_viewed" in session.queries[0]
+    assert "ORDER BY e.created_at, e.id LIMIT 1" in session.queries[0]

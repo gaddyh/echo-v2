@@ -8,7 +8,6 @@ Agreement is a proxy, never ground truth. No conversation content is used.
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -152,83 +151,11 @@ def _estimate_ratio(
     }
 
 
-def _sampling_plan(units: Sequence[QualityUnit]) -> dict[str, Any]:
-    """Shadow plan for a future cohort with the same agreement distribution.
-
-    Calibrate the proxy residual RMSE by agreement cell from first blind
-    labels. Jeffreys smoothing keeps sparse/zero-error cells nonzero.
-    A normal-approximation budget is a planning heuristic, not a CI.
-    GLIDE chooses the actual simulated allocation; a cutoff is explicitly
-    reported, and no historical sampling decision is rewritten.
-    """
-    import numpy as np
-    from glide.samplers import ActiveSampler
-
-    grouped: dict[tuple[str, str], list[QualityUnit]] = defaultdict(list)
-    for unit in units:
-        grouped[(unit.analyzer, unit.judge)].append(unit)
-    if not grouped:
-        return _unavailable("empty_population")
-    scores: dict[tuple[str, str], float] = {}
-    determinable = 0.0
-    for key, members in grouped.items():
-        labels = [u.label for u in members if u.label is not None]
-        if not labels:
-            # Cold start: no learned reliability signal in this cell.
-            return _unavailable("calibration_labels_missing")
-        agreement = float(key[0] == key[1])
-        errors = sum(
-            1.0
-            if label == _INSUFFICIENT
-            else max(
-                (float(label == key[0]) - agreement) ** 2,
-                (float(label == key[1]) - agreement) ** 2,
-            )
-            for label in labels
-        )
-        scores[key] = math.sqrt((errors + 0.5) / (len(labels) + 1.0))
-        determinable += len(members) * (
-            (sum(label != _INSUFFICIENT for label in labels) + 0.5)
-            / (len(labels) + 1.0)
-        )
-    uncertainty = np.array([scores[(u.analyzer, u.judge)] for u in units], dtype=float)
-    n = len(units)
-    # Initial planning approximation (not a stopping guarantee). Account
-    # for finite population and display only a prospective sample count.
-    conditional_margin = TARGET_HALF_WIDTH * determinable / n
-    raw = (1.959963984540054 * float(uncertainty.mean()) / conditional_margin) ** 2
-    budget = min(n, max(1, math.ceil(raw / (1 + raw / n))))
-    try:
-        pi, xi = ActiveSampler().sample(uncertainty, budget, random_seed=42)
-    except (ValueError, RuntimeError, ArithmeticError):
-        return _unavailable("glide_sampler_unsupported")
-    if not np.all(np.isfinite(pi)):
-        return _unavailable("nonfinite_glide_sampling_probability")
-    cells = []
-    for key, members in sorted(grouped.items()):
-        indexes = [i for i, u in enumerate(units) if (u.analyzer, u.judge) == key]
-        cells.append(
-            {
-                "analyzer": key[0],
-                "judge": key[1],
-                "population": len(members),
-                "uncertainty": scores[key],
-                "planned_probability": float(np.mean(pi[indexes])),
-                "simulated_selected": int(np.sum(xi[indexes] == 1)),
-            }
-        )
-    return {
-        "available": True,
-        "method": "GLIDE ActiveSampler (shadow)",
-        "planning_budget": budget,
-        "simulated_selected": int(np.sum(xi == 1)),
-        "cutoff_excluded": int(np.sum(np.isnan(xi))),
-        "cells": cells,
-    }
-
-
 def glide_quality(
-    units: Sequence[QualityUnit], classes: tuple[str, ...], *, frame_complete: bool
+    units: Sequence[QualityUnit],
+    classes: tuple[str, ...],
+    *,
+    frame_complete: bool,
 ) -> dict[str, Any]:
     if not frame_complete:
         return {
@@ -242,7 +169,7 @@ def glide_quality(
         "population": len(units),
         "blind_labels": sum(u.label is not None for u in units),
         "insufficient_information_labels": sum(u.label == _INSUFFICIENT for u in units),
-        "sampling": _sampling_plan(units),
+        "sampling": _unavailable("live_sampling" if units else "empty_population"),
     }
     for component in ("analyzer", "judge"):
         answer[component] = {

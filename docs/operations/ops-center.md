@@ -898,30 +898,40 @@ the last check and relevant historical rows; ordinary healthy checks are
 persisted for comparison but not shown in history.
 
 
-## GLIDE quality estimation (parallel view)
+## GLIDE quality estimation and active blind review
 
 `/debug/guard/quality` links from Guard Overview and Operations Center.
-The existing admin session authorizes the data endpoint
-`/api/debug/guard/admin/glide-quality`. Cognitive (judged extracted
-situations) and the currently pinned Newsletter V2 (judged aggregate
-windows, not per-post accuracy) are separate populations. This is not
-end-to-end discovery evaluation.
+Use **Review next sample** on either analyzer panel; the shared
+representative-review and Gold-candidate flow persists the first blind
+label and recalculates the GLIDE estimate on refresh. Review scope
+matches the selected period and the currently pinned Newsletter V2.
+Cognitive (judged extracted situations) and Newsletter (judged
+aggregate windows, not per-post accuracy) remain separate populations.
+This is not end-to-end discovery evaluation.
 
-The parallel read-only page uses pinned `glide-py==0.13.1` for ASI/IPW
-mean estimation. Conditional accuracy, precision and recall are ratios
-of two GLIDE means with approximate simultaneous 95% intervals using
-97.5% marginal intervals and the Bonferroni rule. A fully labeled finite
-population is reported as an exact census. Missing frame rows, mixed
-model/prompt versions, invalid probabilities, and incomplete selected
-blind labels suppress affected estimates; selection is not annotation
-completion. No unobserved labels are manufactured.
+Pinned `glide-py==0.13.1` supplies ASI/IPW inference. Conditional accuracy,
+precision and recall are ratios of GLIDE means with approximate
+simultaneous 95% intervals (97.5% marginal intervals and Bonferroni).
+A fully labeled finite population is an exact census. Missing frame
+rows, mixed versions, invalid probabilities and selected-label
+nonresponse suppress estimates. Do not stop halfway through a frozen
+draw or report an ordinary fixed-sample interval as anytime-valid.
 
-Sampling is initially shadow-only: first blind labels calibrate
-cell-wise empirical proxy RMSE; a finite-population planning heuristic
-targets a ±5 percentage-point margin and GLIDE ActiveSampler simulates
-the allocation. The projected budget is not a statistical guarantee.
-The calibration assumes similar agreement-cell distributions in future
-cohorts. Cutoff-excluded observations are reported; shadow results never
-overwrite frozen inclusion probabilities or enqueue reviews. Live
-sampling activation requires a separately validated prospective design
-that preserves the full target population and actual probabilities.
+When the existing `GUARD_REVIEW_SAMPLING_ENABLED` is true, prospective
+Cognitive and current Newsletter V2 sampling uses public GLIDE
+`CostOptimalSampler` by default. Set
+`GUARD_GLIDE_ACTIVE_ENABLED=false` to disable this prospective mode.
+Old immutable decisions, labels and probabilities are never rewritten.
+The first genuinely blind labels from earlier matching-version reviews
+calibrate agreement-cell residual RMSE. Missing calibration gets the
+conservative maximum residual. A precision-target planning calculation
+searches the GLIDE cost ratio for an approximate ±5pp accuracy margin;
+the virtual cost ratio is not a monetary cost or hard label quota.
+The maximum cost covers the entire frame, so GLIDE must return a positive
+propensity and a finite selection indicator for every eligible item.
+Any invalid draw aborts the batch; it is never replaced by a truncated
+frame. Actual propensities are stored with round-trip precision.
+Selected labels must all be completed before reporting an achieved interval.
+The planning target is not an exact coverage or sample-size guarantee;
+adaptive stopping mid-frame would require a validated anytime-valid
+finite-population design, which GLIDE 0.13.1 does not provide here.
