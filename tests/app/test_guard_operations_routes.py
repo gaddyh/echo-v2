@@ -2789,6 +2789,7 @@ async def test_glide_quality_route_separate_cohorts_and_auth() -> None:
         FakeOperationsService(),
         tokens,
         admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
         estimation=GlideQuality(),
     ) as client:
         page = await client.get("/debug/guard/quality")
