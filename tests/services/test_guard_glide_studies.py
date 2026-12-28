@@ -11,7 +11,7 @@ from echo_v2.services.guard_glide_studies import WEEK, GuardGlideStudyService
 def _service():
     factory = MagicMock()
     session = factory.return_value.__aenter__.return_value
-    session.execute = AsyncMock()
+    session.execute = AsyncMock(return_value=MagicMock())
     session.commit = AsyncMock()
     quality = MagicMock()
     quality.glide_population = AsyncMock()
