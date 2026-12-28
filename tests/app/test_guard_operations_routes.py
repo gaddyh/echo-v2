@@ -2775,3 +2775,39 @@ async def test_review_sample_and_judge_route_guards() -> None:
     assert unwired_label.status_code == 503
     assert unwired_quality.status_code == 503
     assert unwired_judges_snapshot.status_code == 503
+
+
+async def test_glide_quality_route_separate_cohorts_and_auth() -> None:
+    class GlideQuality:
+        async def glide_estimates(self, **kwargs):
+            return kwargs
+
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        admin_user_ids={"admin"},
+        estimation=GlideQuality(),
+    ) as client:
+        page = await client.get("/debug/guard/quality")
+        assert page.status_code == 200
+        assert "Newsletter V2" in page.text
+        assert "Cognitive Analyzer" in page.text
+        root = "/api/debug/guard/admin/glide-quality"
+        unauthorized = await client.get(root + "?guard_type=cognitive")
+        assert unauthorized.status_code == 401
+        cookies = {"wls": session_id}
+        cognitive = await client.get(root + "?guard_type=cognitive", cookies=cookies)
+        assert cognitive.status_code == 200
+        assert cognitive.json()["analyzer_prompt_version"] is None
+        newsletter = await client.get(root + "?guard_type=newsletter", cookies=cookies)
+        assert newsletter.status_code == 200
+        assert newsletter.json()["analyzer_prompt_version"].startswith("newsletter-v2")
+        bad = await client.get(
+            root + "?guard_type=cognitive&period=bogus", cookies=cookies
+        )
+        assert bad.status_code == 422
+        bad = await client.get(root + "?guard_type=security", cookies=cookies)
+        assert bad.status_code == 422

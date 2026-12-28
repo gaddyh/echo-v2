@@ -896,3 +896,32 @@ The first valid observation is a baseline; a newer stable release than the
 deployed version still raises attention immediately. The monitor panel shows
 the last check and relevant historical rows; ordinary healthy checks are
 persisted for comparison but not shown in history.
+
+
+## GLIDE quality estimation (parallel view)
+
+`/debug/guard/quality` links from Guard Overview and Operations Center.
+The existing admin session authorizes the data endpoint
+`/api/debug/guard/admin/glide-quality`. Cognitive (judged extracted
+situations) and the currently pinned Newsletter V2 (judged aggregate
+windows, not per-post accuracy) are separate populations. This is not
+end-to-end discovery evaluation.
+
+The parallel read-only page uses pinned `glide-py==0.13.1` for ASI/IPW
+mean estimation. Conditional accuracy, precision and recall are ratios
+of two GLIDE means with approximate simultaneous 95% intervals using
+97.5% marginal intervals and the Bonferroni rule. A fully labeled finite
+population is reported as an exact census. Missing frame rows, mixed
+model/prompt versions, invalid probabilities, and incomplete selected
+blind labels suppress affected estimates; selection is not annotation
+completion. No unobserved labels are manufactured.
+
+Sampling is initially shadow-only: first blind labels calibrate
+cell-wise empirical proxy RMSE; a finite-population planning heuristic
+targets a ±5 percentage-point margin and GLIDE ActiveSampler simulates
+the allocation. The projected budget is not a statistical guarantee.
+The calibration assumes similar agreement-cell distributions in future
+cohorts. Cutoff-excluded observations are reported; shadow results never
+overwrite frozen inclusion probabilities or enqueue reviews. Live
+sampling activation requires a separately validated prospective design
+that preserves the full target population and actual probabilities.

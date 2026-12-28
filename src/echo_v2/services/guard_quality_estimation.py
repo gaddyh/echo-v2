@@ -88,6 +88,7 @@ The estimator is pure: identical inputs produce identical outputs, no
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -929,6 +930,132 @@ class GuardQualityEstimationService:
             "judge_prompt_version": judge_prompt_version,
             "guards": guards,
         }
+
+    async def glide_estimates(
+        self, *, period: str, guard_type: str, analyzer_prompt_version: str | None
+    ) -> dict[str, Any]:
+        """Read-only GLIDE view of the reconciled retained judgment population."""
+        from echo_v2.services.guard_glide_quality import (
+            CONFIDENCE_LEVEL,
+            TARGET_HALF_WIDTH,
+            QualityUnit,
+            glide_quality,
+        )
+
+        if guard_type not in ("cognitive", "newsletter"):
+            raise ValueError("invalid GLIDE guard type")
+        now = datetime.now(timezone.utc)
+        since = max(period_since(period, now), GUARD_BOUNDED_WINDOW_CUTOVER)
+        classes = (
+            COGNITIVE_DECISIONS if guard_type == "cognitive" else ("true", "false")
+        )
+        params = {
+            "cognitive_since": since,
+            "security_since": since,
+            "exposure_since": since,
+            "newsletter_since": since,
+            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
+            "guard_type": guard_type,
+            "analyzer_prompt_version": analyzer_prompt_version,
+        }
+        if guard_type == "cognitive":
+            cte = cognitive_evaluations_cte()
+            analyzer_column = "analyzer_decision"
+        else:
+            cte = _PAIRED_EVALUATIONS_CTE
+            analyzer_column = "reconciled_analyzer_decision"
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            cte
+                            + " SELECT l.id::text AS evaluation_id, "
+                            + analyzer_column
+                            + " AS analyzer_decision, l.judge_decision "
+                            "FROM latest l WHERE l.guard_type = :guard_type "
+                            "AND l.exclusion_reason IS NULL "
+                            "AND (CAST(:analyzer_prompt_version AS text) IS NULL "
+                            "OR l.analyzer_prompt_version = :analyzer_prompt_version)"
+                        ),
+                        params,
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        eligible = {
+            r["evaluation_id"]: (r["analyzer_decision"], r["judge_decision"])
+            for r in rows
+            if r["analyzer_decision"] in classes and r["judge_decision"] in classes
+        }
+        frame = await self._sampling.population_projection(
+            guard_type=guard_type, since=since
+        )
+        matched = [
+            u
+            for u in frame
+            if u["evaluation_id"] in eligible
+            and (u["analyzer_decision"], u["judge_decision"])
+            == eligible[u["evaluation_id"]]
+        ]
+        reviewed = [u["sample_id"] for u in matched if u["status"] == "reviewed"]
+        labels = await self._initial_labels(reviewed)
+        exposed = await self._exposed_sample_ids(reviewed)
+        versions = {
+            (
+                u["analyzer_model"],
+                u["analyzer_version"],
+                u["analyzer_prompt_version"],
+                u["judge_model"],
+                u["judge_prompt_version"],
+            )
+            for u in matched
+        }
+        units = [
+            QualityUnit(
+                analyzer=u["analyzer_decision"],
+                judge=u["judge_decision"],
+                probability=(
+                    float(u["inclusion_probability"])
+                    if u["inclusion_probability"] is not None
+                    else None
+                ),
+                selected=u["status"] in ("selected", "reviewed", "expired"),
+                label=(
+                    labels.get(u["sample_id"])
+                    if u["status"] == "reviewed" and u["sample_id"] not in exposed
+                    else None
+                ),
+            )
+            for u in matched
+        ]
+        result = await asyncio.to_thread(
+            glide_quality,
+            units,
+            classes,
+            frame_complete=(len(matched) == len(eligible) and len(versions) <= 1),
+        )
+        result.update(
+            {
+                "guard_type": guard_type,
+                "period": period,
+                "since": since.isoformat(),
+                "eligible_population": len(eligible),
+                "frame_missing": len(eligible) - len(matched),
+                "mixed_versions": len(versions) > 1,
+                "selected": sum(u.selected for u in units),
+                "pending_or_nonblind": sum(
+                    u.selected and u.label is None for u in units
+                ),
+                "unit": "judged situation"
+                if guard_type == "cognitive"
+                else "judged window",
+                "confidence_level": CONFIDENCE_LEVEL,
+                "target_half_width": TARGET_HALF_WIDTH,
+            }
+        )
+        return result
 
     async def _cognitive_estimate(
         self,

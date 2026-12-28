@@ -39,6 +39,7 @@ prod = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
+    "glide-py==0.13.1 ; python_version >= '3.13'",
     # Pinned guardmyteen_ai runtime (Cognitive Analyzer + identity
     # pseudonymization + Newsletter V2). The package requires Python >= 3.12
     # while this project deliberately keeps requires-python >= 3.10 (see
@@ -100,6 +101,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
+    "glide-py==0.13.1 ; python_version >= '3.13'",
     "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@d63c8a76329b3c6ca9c169573b19c22615102421 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
@@ -165,5 +167,7 @@ module = [
     "google.genai.*",
     "yaml.*",
     "guardmyteen_ai.*",
+    "glide.*",
 ]
 ignore_missing_imports = true
+
