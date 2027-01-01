@@ -23,7 +23,7 @@ API call counts). This file summarizes and covers everything else.
 
 ```bash
 python3.13 -m venv .venv
-.venv/bin/pip install -e ".[dev]"        # CI installs exactly this
+.venv/bin/python scripts/install_dependencies.py dev  # CI uses the same installer
 cp .env.example .env                      # then fill real values
 docker compose up -d db                  # local Postgres 16 (echo:echo@localhost:5432/echo)
 ```
@@ -33,6 +33,9 @@ docker compose up -d db                  # local Postgres 16 (echo:echo@localhos
 - `pip install -e ".[dev]"` on Python 3.10 fails at dependency
   resolution (`langsmith>=0.16` needs ≥3.11); CI and production run
   Python 3.13.
+
+For private dependency authentication and the Render build command, see
+[Private GuardMyTeen dependency](operations/private-guardmyteen-dependency.md).
 
 ## Testing
 
